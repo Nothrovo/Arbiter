@@ -1,7 +1,51 @@
 /* Arbiter themes — override design tokens via html[data-theme].
-   Default (dark) lives in tokens.css :root. Each theme swaps the full
+   Default (Garnet) lives in tokens.css :root. Each theme swaps the full
    neutral + semantic palette, so every surface, table, badge and chart
    re-themes without touching component CSS. */
+
+/* ── Garnet (Default) ── */
+html[data-theme="garnet"]{
+  color-scheme:dark;
+  --ground:#330511;--surface:#440817;--raised:#580c1f;--hover:#6b0f26;
+  --text:#FBE6E8;--muted:#E8939C;--border:#7A1027;--control:#B8283F;
+  --inverse:#330511;
+  --critical:#ff8a7a;--critical-bg:#521218;
+  --warning:#f4cf72;--warning-bg:#4a3210;
+  --success:#8de4b3;--success-bg:#133627;
+  --info:#93c8ff;--info-bg:#152c4a;
+  --scrim:rgb(20 2 7 / .72);--float-shadow:0 12px 32px rgb(16 1 5 / .55);
+}
+:root:not([data-theme]) .button.primary,
+html[data-theme="garnet"] .button.primary{
+  background:#B8283F;border-color:#B8283F;color:#FBE6E8;
+}
+@media(hover:hover) and (pointer:fine){
+  :root:not([data-theme]) .button.primary:hover:not(:disabled),
+  html[data-theme="garnet"] .button.primary:hover:not(:disabled){
+    background:#9c1e34;border-color:#E8939C;
+  }
+}
+:root:not([data-theme]) .nav-link[aria-current=page],
+html[data-theme="garnet"] .nav-link[aria-current=page]{
+  background:var(--raised);box-shadow:inset 3px 0 0 #B8283F;
+}
+:root:not([data-theme]) .sidebar,
+html[data-theme="garnet"] .sidebar{
+  background:linear-gradient(180deg,#4a0819 0%,#330511 240px);
+}
+
+/* ── Gelap ── */
+html[data-theme="dark"]{
+  color-scheme:dark;
+  --ground:#111111;--surface:#181818;--raised:#242424;--hover:#292929;
+  --text:#f5f5f5;--muted:#b8b8b8;--border:#383838;--control:#757575;
+  --inverse:#111111;
+  --critical:#ff9292;--critical-bg:#321b1b;
+  --warning:#e8c16a;--warning-bg:#302919;
+  --success:#8dd4aa;--success-bg:#1c2c23;
+  --info:#a8c7fa;--info-bg:#1e2938;
+  --scrim:rgb(0 0 0 / .65);--float-shadow:0 12px 32px rgb(0 0 0 / .35);
+}
 
 /* ── Terang ── */
 html[data-theme="light"]{
@@ -88,3 +132,16 @@ html[data-theme="contrast"]{
 .theme-option:hover{background:var(--hover)}
 .theme-option.active{border-color:var(--control);box-shadow:inset 0 0 0 1px var(--control)}
 .theme-option.active::after{content:"✓";font-weight:600}
+
+/* ── Utility-bar theme switcher (all roles) ── */
+.theme-menu{position:relative}
+.theme-menu summary::-webkit-details-marker{display:none}
+.theme-trigger{min-height:36px;padding:6px 10px;gap:8px;font-size:13px}
+.theme-trigger .theme-dot,.theme-menu-item .theme-dot{width:12px;height:12px;border-radius:50%;flex:none;box-shadow:inset 0 0 0 1px rgb(127 127 127 / .55)}
+.theme-menu-panel{min-width:210px}
+.theme-menu-heading{margin:0;padding:6px 10px 4px;font-size:11px;font-weight:600;letter-spacing:.02em;text-transform:uppercase;color:var(--muted)}
+.theme-menu-item{display:flex;align-items:center;gap:8px;border-radius:var(--radius-control);font-size:13px;cursor:pointer}
+.theme-menu-item:hover{background:var(--hover)}
+.theme-menu-item.active{background:var(--surface);font-weight:600}
+.theme-menu-item.active::after{content:"✓";margin-left:auto;font-weight:600}
+@media(max-width:767px){.theme-trigger-label{display:none}}

@@ -5,3 +5,9 @@
 .nav-group-label:first-child{margin-top:0}
 .sidebar{gap:16px}
 .page-heading:focus,.page-heading:focus-visible,h1[tabindex="-1"]:focus,h1[tabindex="-1"]:focus-visible{outline:none}
+.app-shell.is-login-gate,.app-shell:has(> #sidebar[hidden]){grid-template-columns:minmax(0,1fr)}
+.app-shell.is-login-gate .page-content{min-height:100dvh;display:grid;place-items:center;padding:24px}
+.login-card{width:min(420px,100%);padding:28px;border:1px solid var(--border);border-radius:var(--radius-panel);background:var(--surface);box-shadow:var(--float-shadow)}
+.login-card-brand{display:flex;align-items:center;gap:var(--space-2);margin-bottom:var(--space-2)}
+.login-card-brand h1{font-size:1.35rem;margin:0}
+.login-card-sub{margin-bottom:var(--space-4)}

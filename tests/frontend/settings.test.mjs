@@ -128,3 +128,38 @@ test('router resolves the settings, wazuh-queries, and error-codes destinations 
   assert.equal(cpanelTable.title, 'cPanel');
   assert.equal(cpanelTable.items[0].code, '508');
 });
+
+test('garnet is the default palette, dark/light themes remain available, and utility bar binds theme to account', async () => {
+  const {DEFAULT_THEME, THEMES, getTheme, normalizeTheme} = await import('../../app/static/js/ui/theme.js');
+  assert.equal(DEFAULT_THEME, 'garnet');
+  assert.equal(getTheme(), 'garnet');
+  assert.equal(normalizeTheme('unknown-theme'), 'garnet');
+  assert.equal(normalizeTheme('DARK'), 'dark');
+  assert.equal(normalizeTheme('light'), 'light');
+  assert.deepEqual(THEMES.slice(0, 3).map(([key]) => key), ['garnet', 'dark', 'light']);
+
+  const tokensCss = readFileSync(new URL('app/static/styles/tokens.css', root), 'utf8');
+  for (const hex of ['#FBE6E8', '#E8939C', '#B8283F', '#7A1027', '#330511']) {
+    assert.ok(tokensCss.includes(hex), `tokens.css includes Garnet color ${hex}`);
+  }
+
+  const themesCss = readFileSync(new URL('app/static/styles/themes.css', root), 'utf8');
+  assert.match(themesCss, /html\[data-theme="garnet"\]/);
+  assert.match(themesCss, /html\[data-theme="dark"\]/);
+  assert.match(themesCss, /html\[data-theme="light"\]/);
+
+  const html = readFileSync(new URL('app/index.html', root), 'utf8');
+  assert.match(html, /localStorage\.getItem\('arbiter:theme'\)\|\|'garnet'/);
+  assert.match(html, /id="theme-switcher"/);
+
+  const appJs = readFileSync(new URL('app/static/js/app.js', root), 'utf8');
+  assert.match(appJs, /saveAccountTheme/);
+  assert.match(appJs, /clearStoredTheme\(\)/);
+  assert.match(appJs, /applyTheme\(currentUser\?\.theme\|\|DEFAULT_THEME\)/);
+  assert.match(appJs, /classList\.add\('is-login-gate'\)/);
+  assert.match(appJs, /classList\.remove\('is-login-gate'\)/);
+
+  const shellCss = readFileSync(new URL('app/static/styles/shell.css', root), 'utf8');
+  assert.match(shellCss, /\.app-shell\.is-login-gate[\s\S]*grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(shellCss, /\.login-card\{/);
+});

@@ -13,7 +13,7 @@
   <link rel="stylesheet" href="/static/styles/shell.css">
   <link rel="stylesheet" href="/static/styles/components.css">
   <link rel="stylesheet" href="/static/styles/ledger.css">
-  <script>try{var t=localStorage.getItem('arbiter:theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+  <script>try{var t=localStorage.getItem('arbiter:theme')||'garnet';document.documentElement.setAttribute('data-theme',t);}catch(e){document.documentElement.setAttribute('data-theme','garnet');}</script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Lewati ke area kerja</a>
@@ -64,6 +64,16 @@
           <button class="button icon-button realtime-toggle" id="realtime-toggle" aria-pressed="false" aria-label="Aktifkan monitor realtime Wazuh" title="Monitor realtime: nonaktif"></button>
           <span class="connection" id="connection-state" data-state="checking" role="status"><span class="status-dot" aria-hidden="true"></span><span class="connection-label">Memeriksa koneksi…</span></span>
           <button class="button icon-button" id="refresh-workspace" aria-label="Perbarui area kerja"></button>
+          <details class="format-menu theme-menu" id="theme-switcher">
+            <summary class="button theme-trigger" aria-label="Pilih tema tampilan" title="Ubah tema tampilan">
+              <span class="theme-dot" id="theme-switcher-dot" aria-hidden="true"></span>
+              <span class="theme-trigger-label" id="theme-switcher-label">Garnet</span>
+            </summary>
+            <div class="theme-menu-panel" role="menu" aria-label="Pilihan tema akun">
+              <p class="theme-menu-heading">Tema akun</p>
+              <div id="theme-switcher-options"></div>
+            </div>
+          </details>
           <span id="user-session-slot" style="display:inline-flex;align-items:center;gap:var(--space-2)"></span>
         </div>
       </header>

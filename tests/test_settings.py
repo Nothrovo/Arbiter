@@ -717,6 +717,81 @@ class SettingsAPITests(unittest.TestCase):
         self.assertTrue(captured["sidecar_writeback"])
         self.assertNotIn("SyntheticVtSecret999", enrich_res.text)
 
+    def test_account_theme_defaults_to_garnet_and_persists_per_user(self):
+        from app.auth import _default_admin_credentials
+
+        admin_user, admin_pass = _default_admin_credentials()
+        enforced = {"x-arbiter-auth-enforce": "1"}
+
+        self.client.cookies.clear()
+        unauth = self.client.put("/api/auth/me/theme", json={"theme": "light"}, headers=enforced)
+        self.assertEqual(unauth.status_code, 401, unauth.text)
+
+        # Admin defaults to Garnet
+        login_admin = self.client.post("/api/auth/login", json={"username": admin_user, "password": admin_pass})
+        self.assertEqual(login_admin.status_code, 200, login_admin.text)
+        self.assertEqual(login_admin.json()["user"]["theme"], "garnet")
+
+        me_admin = self.client.get("/api/auth/me")
+        self.assertEqual(me_admin.status_code, 200, me_admin.text)
+        self.assertEqual(me_admin.json()["user"]["theme"], "garnet")
+
+        # Create non-admin accounts (analyst & director); both start with Garnet
+        c1 = self.client.post("/api/auth/users", json={
+            "username": "analis_tema",
+            "display_name": "Analis Tema",
+            "role": "analyst",
+            "password": "SyntheticPass123",
+        }, headers=enforced)
+        self.assertEqual(c1.status_code, 200, c1.text)
+        self.assertEqual(c1.json()["user"]["theme"], "garnet")
+
+        c2 = self.client.post("/api/auth/users", json={
+            "username": "lead_tema",
+            "display_name": "Lead Tema",
+            "role": "director",
+            "password": "SyntheticPass456",
+        }, headers=enforced)
+        self.assertEqual(c2.status_code, 200, c2.text)
+        self.assertEqual(c2.json()["user"]["theme"], "garnet")
+
+        # Analyst can set Light theme on their own account (not blocked by admin-only middleware)
+        self.client.cookies.clear()
+        login_analyst = self.client.post("/api/auth/login", json={"username": "analis_tema", "password": "SyntheticPass123"})
+        self.assertEqual(login_analyst.status_code, 200, login_analyst.text)
+        self.assertEqual(login_analyst.json()["user"]["theme"], "garnet")
+
+        bad_theme = self.client.put("/api/auth/me/theme", json={"theme": "neon"}, headers=enforced)
+        self.assertEqual(bad_theme.status_code, 422, bad_theme.text)
+
+        set_light = self.client.put("/api/auth/me/theme", json={"theme": "light"}, headers=enforced)
+        self.assertEqual(set_light.status_code, 200, set_light.text)
+        self.assertEqual(set_light.json()["theme"], "light")
+        self.assertEqual(set_light.json()["user"]["theme"], "light")
+
+        # Director still has Garnet (isolated per account) and can choose Dark
+        self.client.cookies.clear()
+        login_director = self.client.post("/api/auth/login", json={"username": "lead_tema", "password": "SyntheticPass456"})
+        self.assertEqual(login_director.status_code, 200, login_director.text)
+        self.assertEqual(login_director.json()["user"]["theme"], "garnet")
+
+        set_dark = self.client.put("/api/auth/me/theme", json={"theme": "dark"}, headers=enforced)
+        self.assertEqual(set_dark.status_code, 200, set_dark.text)
+        self.assertEqual(set_dark.json()["theme"], "dark")
+
+        # Re-login verifies each account retained its own theme
+        self.client.cookies.clear()
+        relogin_analyst = self.client.post("/api/auth/login", json={"username": "analis_tema", "password": "SyntheticPass123"})
+        self.assertEqual(relogin_analyst.json()["user"]["theme"], "light")
+
+        self.client.cookies.clear()
+        relogin_director = self.client.post("/api/auth/login", json={"username": "lead_tema", "password": "SyntheticPass456"})
+        self.assertEqual(relogin_director.json()["user"]["theme"], "dark")
+
+        self.client.cookies.clear()
+        relogin_admin = self.client.post("/api/auth/login", json={"username": admin_user, "password": admin_pass})
+        self.assertEqual(relogin_admin.json()["user"]["theme"], "garnet")
+
 
 if __name__ == "__main__":
     unittest.main()

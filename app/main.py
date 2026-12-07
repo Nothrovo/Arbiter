@@ -18,14 +18,17 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import (
+    DEFAULT_THEME,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
+    VALID_THEMES,
     authenticate_user,
     create_session_token,
     create_user,
     delete_user,
     get_user,
     list_users,
+    set_user_theme,
     update_user,
     verify_session_token,
 )
@@ -4581,13 +4584,21 @@ def index_page():
 WAZUH_QUERIES_STATE_KEY = "wazuh_query_formulas"
 
 
-def _require_admin_user(request: Request, conn) -> dict[str, Any]:
+def _require_authenticated_user(request: Request, conn) -> dict[str, Any]:
     user = getattr(request.state, "user", None) or _extract_request_user(request)
     if not user:
         if PORT == 0 and request.headers.get("x-arbiter-auth-enforce") != "1":
             users = list_users(conn)
-            return next((u for u in users if u["role"] == "admin"), {"username": "admin", "role": "admin", "display_name": "Administrator"})
+            return next(
+                (u for u in users if u["role"] == "admin"),
+                {"username": "admin", "role": "admin", "display_name": "Administrator", "theme": DEFAULT_THEME},
+            )
         raise HTTPException(status_code=401, detail="Sesi login diperlukan. Silakan login terlebih dahulu.")
+    return user
+
+
+def _require_admin_user(request: Request, conn) -> dict[str, Any]:
+    user = _require_authenticated_user(request, conn)
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Akses ditolak. Fitur ini hanya dapat diakses oleh Admin.")
     return user
@@ -4600,7 +4611,28 @@ def api_auth_me(request: Request):
     user = _extract_request_user(request)
     if not user:
         return {"authenticated": False, "user": None}
+    if "theme" not in user:
+        user = {**user, "theme": DEFAULT_THEME}
     return {"authenticated": True, "user": user}
+
+
+@app.put("/api/auth/me/theme")
+def api_set_my_theme(payload: dict[str, Any], request: Request):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload tema tidak valid.")
+    raw_theme = str(payload.get("theme") or "").strip().lower()
+    if raw_theme not in VALID_THEMES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Tema tidak valid. Pilihan: {', '.join(VALID_THEMES)}.",
+        )
+    with get_db() as conn:
+        actor = _require_authenticated_user(request, conn)
+        try:
+            updated = set_user_theme(conn, actor["username"], raw_theme)
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from None
+        return {"ok": True, "theme": updated["theme"], "user": updated}
 
 
 @app.get("/api/reviewers")

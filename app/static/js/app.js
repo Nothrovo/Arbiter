@@ -7,6 +7,7 @@ import {createNavigationMemory} from './state/navigation.js';
 import {normalizeSidebarState,readSidebarState,writeSidebarState,toggleSidebarState} from './state/sidebar.js';
 import {tenantScope, tenantValues} from './state/scope.js';
 import {esc, icon, emptyState, errorState, loadingRows} from './ui/primitives.js';
+import {THEMES, DEFAULT_THEME, getTheme, applyTheme, clearStoredTheme, saveAccountTheme, themeInfo} from './ui/theme.js';
 
 const main=document.querySelector('#main-content');
 const tenantSelect=document.querySelector('#workspace-tenant');
@@ -31,6 +32,44 @@ document.querySelector('#close-navigation').innerHTML=icon('close');
 document.querySelector('#refresh-workspace').innerHTML=icon('refresh');
 document.querySelector('[data-close-dialog]').innerHTML=icon('close');
 for(const button of document.querySelectorAll('[data-close-tenant-scope]'))button.innerHTML=icon('close');
+
+const themeSwitcher=document.querySelector('#theme-switcher');
+const themeSwitcherDot=document.querySelector('#theme-switcher-dot');
+const themeSwitcherLabel=document.querySelector('#theme-switcher-label');
+const themeSwitcherOptions=document.querySelector('#theme-switcher-options');
+function syncThemeSwitcher(active=getTheme()){
+  const [cleanKey,fullLabel,sw]=themeInfo(active);
+  const shortLabel=fullLabel.replace(/\s*\(Default\)$/i,'');
+  if(themeSwitcherDot)themeSwitcherDot.style.background=sw;
+  if(themeSwitcherLabel)themeSwitcherLabel.textContent=shortLabel;
+  if(themeSwitcherOptions){
+    themeSwitcherOptions.innerHTML=THEMES.map(([key,label,dot])=>`<button type="button" class="theme-menu-item${cleanKey===key?' active':''}" role="menuitemradio" aria-checked="${cleanKey===key}" data-theme-choice="${esc(key)}"><span class="theme-dot" style="background:${dot}" aria-hidden="true"></span><span>${esc(label)}</span></button>`).join('');
+  }
+}
+themeSwitcherOptions?.addEventListener('click',async event=>{
+  const choice=event.target.closest('.theme-menu-item[data-theme-choice]');
+  if(!choice)return;
+  const chosen=choice.dataset.themeChoice;
+  if(themeSwitcher)themeSwitcher.open=false;
+  try{
+    const res=await saveAccountTheme(chosen);
+    if(currentUser)currentUser.theme=res.theme;
+    notify(`Tema "${themeInfo(res.theme)[1]}" disimpan ke akun Anda.`,'success');
+  }catch(err){
+    notify(err.message||'Gagal menyimpan tema akun.','error');
+  }
+});
+document.addEventListener('click',event=>{
+  if(themeSwitcher?.open&&!themeSwitcher.contains(event.target))themeSwitcher.open=false;
+});
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&themeSwitcher?.open){
+    themeSwitcher.open=false;
+    themeSwitcher.querySelector('summary')?.focus();
+  }
+});
+window.addEventListener('arbiter:theme-changed',event=>syncThemeSwitcher(event.detail?.theme||getTheme()));
+syncThemeSwitcher(getTheme());
 
 function notify(message,kind='info'){
   const region=document.querySelector('#notifications');clearTimeout(notifyTimer);
@@ -61,21 +100,23 @@ function applyUserPermissions(){
   slot.querySelector('#logout-button')?.addEventListener('click',async()=>{
     try{await json('/api/auth/logout',{method:'POST'});}catch{/* ignore */}
     currentUser=null;
+    clearStoredTheme();
     renderLoginGate();
   });
 }
 function renderLoginGate(){
   controller?.abort();if(typeof cleanup==='function')cleanup();cleanup=null;guard=null;
+  document.querySelector('.app-shell')?.classList.add('is-login-gate');
   document.querySelector('#sidebar')?.setAttribute('hidden','');
   document.querySelector('.utility-bar')?.setAttribute('hidden','');
   document.title='Login — Arbiter';
   main.innerHTML=`
-    <div style="max-width:420px;margin:10vh auto;padding:var(--space-5);border:1px solid var(--border-subtle);border-radius:var(--radius-md);background:var(--surface-raised, var(--bg-elevated, transparent))">
-      <div style="display:flex;align-items:center;gap:var(--space-2);margin-bottom:var(--space-2)">
+    <div class="login-card">
+      <div class="login-card-brand">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 19 8-15 8 15M7 14h10M12 4v17M7 21h10"/></svg>
-        <h1 style="font-size:1.35rem;margin:0">Arbiter</h1>
+        <h1>Arbiter</h1>
       </div>
-      <p class="meta" style="margin-bottom:var(--space-4)">Investigation Desk — Masuk untuk mengakses workspace SOC.</p>
+      <p class="meta login-card-sub">Investigation Desk — Masuk untuk mengakses workspace SOC.</p>
       <form id="login-form" class="stack" novalidate>
         <div class="field">
           <label for="login-username">Username</label>
@@ -102,6 +143,8 @@ function renderLoginGate(){
     try{
       const res=await json('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
       currentUser=res.user;
+      applyTheme(currentUser?.theme||DEFAULT_THEME);
+      document.querySelector('.app-shell')?.classList.remove('is-login-gate');
       document.querySelector('#sidebar')?.removeAttribute('hidden');
       document.querySelector('.utility-bar')?.removeAttribute('hidden');
       applyUserPermissions();
@@ -119,14 +162,16 @@ async function render(route){
     authChecked=true;
     try{
       const me=await json('/api/auth/me',{timeout:10000});
-      if(me&&me.authenticated===false){currentUser=null;currentRoute=route;renderLoginGate();return;}
-      currentUser=me?.user||{username:'admin',display_name:'Administrator',role:'admin'};
+      if(me&&me.authenticated===false){currentUser=null;clearStoredTheme();currentRoute=route;renderLoginGate();return;}
+      currentUser=me?.user||{username:'admin',display_name:'Administrator',role:'admin',theme:DEFAULT_THEME};
+      applyTheme(currentUser?.theme||DEFAULT_THEME);
     }catch{
-      currentUser={username:'admin',display_name:'Administrator',role:'admin'};
+      currentUser={username:'admin',display_name:'Administrator',role:'admin',theme:getTheme()};
     }
     applyUserPermissions();
   }
   if(authChecked&&!currentUser){currentRoute=route;renderLoginGate();return;}
+  document.querySelector('.app-shell')?.classList.remove('is-login-gate');
   const version=++routeVersion;
   const oldSearch=main.querySelector('#triage-search');
   const restoreSearch=oldSearch===document.activeElement?{start:oldSearch.selectionStart,end:oldSearch.selectionEnd}:null;

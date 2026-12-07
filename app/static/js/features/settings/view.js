@@ -1,6 +1,6 @@
 import {json} from '../../api/client.js';
 import {esc, icon, errorState, loadingRows} from '../../ui/primitives.js';
-import {THEMES, getTheme, applyTheme} from '../../ui/theme.js';
+import {THEMES, getTheme, saveAccountTheme} from '../../ui/theme.js';
 import {
   REALTIME_SEVERITY_OPTIONS,
   EXCLUSION_FIELD_OPTIONS,
@@ -503,7 +503,7 @@ export async function mount(ctx) {
               <div class="theme-picker" role="radiogroup" aria-label="Pilih tema warna">
                 ${THEMES.map(([key, label, sw]) => `<button type="button" class="theme-option ${getTheme() === key ? 'active' : ''}" data-theme="${key}" aria-pressed="${getTheme() === key}" title="${esc(label)}"><span class="theme-dot" style="background:${sw}"></span>${esc(label)}</button>`).join('')}
               </div>
-              <span class="meta">Berlaku seketika dan tersimpan di browser ini.</span>
+              <span class="meta">Berlaku seketika dan tersimpan pada akun Anda.</span>
             </div>
           </div>
         </section>
@@ -689,13 +689,24 @@ export async function mount(ctx) {
     const themeBtn = event.target.closest('.theme-option[data-theme]');
     if (themeBtn) {
       const chosen = themeBtn.dataset.theme;
-      applyTheme(chosen);
-      for (const b of root.querySelectorAll('.theme-option[data-theme]')) {
-        const on = b.dataset.theme === chosen;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-pressed', String(on));
+      const syncButtons = active => {
+        for (const b of root.querySelectorAll('.theme-option[data-theme]')) {
+          const on = b.dataset.theme === active;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-pressed', String(on));
+        }
+      };
+      try {
+        const saved = await saveAccountTheme(chosen, {signal});
+        if (ctx.user) ctx.user.theme = saved.theme;
+        syncButtons(saved.theme);
+        notify(`Tema "${THEMES.find(([k]) => k === saved.theme)?.[1] || saved.theme}" disimpan ke akun Anda.`, 'success');
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          syncButtons(getTheme());
+          notify(err.message || 'Gagal menyimpan tema akun.', 'error');
+        }
       }
-      notify(`Tema "${THEMES.find(([k]) => k === chosen)?.[1] || chosen}" diterapkan.`, 'success');
       return;
     }
     const tab = event.target.closest('[data-settings-tab]');
@@ -864,6 +875,15 @@ export async function mount(ctx) {
       if (error.name !== 'AbortError') renderStatus(error.message, 'error');
     } finally {
       if (submit.isConnected) submit.disabled = false;
+    }
+  }, {signal});
+
+  window.addEventListener('arbiter:theme-changed', event => {
+    const active = event.detail?.theme || getTheme();
+    for (const b of root.querySelectorAll('.theme-option[data-theme]')) {
+      const on = b.dataset.theme === active;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
     }
   }, {signal});
 

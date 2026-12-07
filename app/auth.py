@@ -24,7 +24,14 @@ AUTH_USERS_KEY = "auth_users"
 SESSION_COOKIE_NAME = "arbiter_session"
 SESSION_TTL_SECONDS = 12 * 3600  # 12 hours
 VALID_ROLES = {"admin", "director", "analyst"}
+DEFAULT_THEME = "garnet"
+VALID_THEMES = ("garnet", "dark", "light", "midnight", "ember", "forest", "violet", "contrast")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
+
+
+def normalize_theme(value: Any) -> str:
+    clean = str(value or "").strip().lower()
+    return clean if clean in VALID_THEMES else DEFAULT_THEME
 
 
 def _default_admin_credentials() -> tuple[str, str]:
@@ -66,6 +73,7 @@ def sanitize_user(record: dict[str, Any]) -> dict[str, Any]:
         "username": username,
         "display_name": str(record.get("display_name") or username).strip() or username,
         "role": role,
+        "theme": normalize_theme(record.get("theme")),
         "created_at": str(record.get("created_at") or ""),
         "updated_at": str(record.get("updated_at") or ""),
     }
@@ -86,6 +94,7 @@ def _load_raw_users(conn) -> list[dict[str, Any]]:
         "username": admin_user,
         "display_name": "Administrator",
         "role": "admin",
+        "theme": DEFAULT_THEME,
         "password_hash": _hash_password(admin_pass),
         "created_at": now,
         "updated_at": now,
@@ -136,6 +145,7 @@ def create_user(
     password: str,
     role: str = "analyst",
     display_name: str = "",
+    theme: str | None = None,
 ) -> dict[str, Any]:
     clean_username = str(username or "").strip()
     if not _USERNAME_RE.match(clean_username):
@@ -158,6 +168,7 @@ def create_user(
         "username": clean_username,
         "display_name": clean_display,
         "role": clean_role,
+        "theme": normalize_theme(theme),
         "password_hash": _hash_password(password),
         "created_at": now,
         "updated_at": now,
@@ -174,6 +185,7 @@ def update_user(
     password: str | None = None,
     role: str | None = None,
     display_name: str | None = None,
+    theme: str | None = None,
 ) -> dict[str, Any]:
     target = str(username or "").strip().lower()
     if not target:
@@ -198,6 +210,12 @@ def update_user(
         clean_display = str(display_name).strip()[:100]
         record["display_name"] = clean_display or record["username"]
 
+    if theme is not None and str(theme).strip() != "":
+        clean_theme = str(theme).strip().lower()
+        if clean_theme not in VALID_THEMES:
+            raise ValueError(f"Tema tidak valid. Pilihan: {', '.join(VALID_THEMES)}.")
+        record["theme"] = clean_theme
+
     if password is not None and str(password) != "":
         if len(password) < 6:
             raise ValueError("Password baru minimal 6 karakter.")
@@ -205,6 +223,26 @@ def update_user(
             raise ValueError("Password terlalu panjang.")
         record["password_hash"] = _hash_password(password)
 
+    record["updated_at"] = datetime.now(timezone.utc).isoformat()
+    users[idx] = record
+    _save_raw_users(conn, users)
+    return sanitize_user(record)
+
+
+def set_user_theme(conn, username: str, theme: str) -> dict[str, Any]:
+    """Persist a validated theme preference directly on a user account."""
+    clean_theme = str(theme or "").strip().lower()
+    if clean_theme not in VALID_THEMES:
+        raise ValueError(f"Tema tidak valid. Pilihan: {', '.join(VALID_THEMES)}.")
+    target = str(username or "").strip().lower()
+    if not target:
+        raise ValueError("Username tidak valid.")
+    users = _load_raw_users(conn)
+    idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
+    if idx is None:
+        raise ValueError("Pengguna tidak ditemukan.")
+    record = dict(users[idx])
+    record["theme"] = clean_theme
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
     users[idx] = record
     _save_raw_users(conn, users)
