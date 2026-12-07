@@ -53,12 +53,6 @@ export const DEFAULT_SETTINGS = {
     min_rule_level: 7,
     max_rule_level: null,
   },
-  ai: {
-    enabled: false,
-    base_url: 'http://127.0.0.1:11434',
-    model: 'hf.co/XHToken/Spark-X2.6-4B-GGUF:Q4_K_M',
-    timeout_seconds: 90,
-  },
   intel: {
     web_url: 'http://localhost:3001',
     sidecar_url: '',
@@ -108,24 +102,12 @@ export function exclusionRuleStats(settings) {
   return {total, active, inert: total - active};
 }
 
-export function normalizeOllamaBaseUrl(value) {
-  let raw = String(value ?? '').trim();
-  if (!raw) return 'http://127.0.0.1:11434';
-  for (const suffix of ['/api/generate', '/api/tags', '/api/chat', '/api/embeddings', '/api/embed', '/v1/chat/completions', '/v1']) {
-    if (raw.toLowerCase().endsWith(suffix)) {
-      raw = raw.slice(0, -suffix.length);
-      break;
-    }
-  }
-  return raw.replace(/\/+$/, '');
-}
-
 const clone = value => JSON.parse(JSON.stringify(value));
 
 export function normalizeSettings(value) {
   const base = clone(DEFAULT_SETTINGS);
   if (!value || typeof value !== 'object') return base;
-  for (const section of ['wazuh', 'realtime', 'ai', 'intel', 'ui', 'exclusions']) {
+  for (const section of ['wazuh', 'realtime', 'intel', 'ui', 'exclusions']) {
     if (value[section] && typeof value[section] === 'object') Object.assign(base[section], value[section]);
   }
   base.wazuh.enabled = Boolean(base.wazuh.enabled);
@@ -149,10 +131,6 @@ export function normalizeSettings(value) {
       ? Math.trunc(maxLevel)
       : null;
   }
-  base.ai.enabled = Boolean(base.ai.enabled);
-  base.ai.base_url = normalizeOllamaBaseUrl(base.ai.base_url);
-  const aiTimeout = Number(base.ai.timeout_seconds);
-  base.ai.timeout_seconds = Number.isFinite(aiTimeout) && aiTimeout >= 10 && aiTimeout <= 180 ? aiTimeout : 90;
   const rawWebUrl = String(base.intel.web_url || '').trim().replace(/\/ip\/?$/i, '').replace(/\/+$/, '');
   base.intel.web_url = rawWebUrl || 'http://localhost:3001';
   base.intel.sidecar_url = String(base.intel.sidecar_url || '').trim();
@@ -187,10 +165,4 @@ export function wazuhSummary(settings) {
   if (!wazuh.indexer_url) return 'Wazuh Indexer belum dikonfigurasi';
   if (!wazuh.enabled) return 'Wazuh Indexer dikonfigurasi, monitor dimatikan';
   return `Wazuh Indexer aktif · ${wazuh.index_pattern}`;
-}
-
-export function aiLabel(settings) {
-  const normalized = normalizeSettings(settings);
-  if (!normalized.ai.enabled) return 'AI Triage: nonaktif (heuristik lokal)';
-  return `AI Triage: ${normalized.ai.model} via ${normalized.ai.base_url}`;
 }

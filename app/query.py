@@ -183,12 +183,13 @@ def alert_where(
             clauses.append("a.id = ANY(%s)")
             params.append(parsed_ids)
     if q:
+        escaped_q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         columns = (
             "a.alert_id", "a.agent_name", "a.agent_ip", "a.rule_id", "a.description",
             "a.source_ip", "a.cve", "a.tenant", "a.location", "a.decoder", "a.raw::text",
         )
-        clauses.append("(" + " OR ".join(f"{column} ILIKE %s" for column in columns) + ")")
-        params.extend([f"%{q}%"] * len(columns))
+        clauses.append("(" + " OR ".join(f"{column} ILIKE %s ESCAPE '\\'" for column in columns) + ")")
+        params.extend([f"%{escaped_q}%"] * len(columns))
     tenant_sql, tenant_params = tenant_clause("a", tenant)
     if tenant_sql:
         clauses.append(tenant_sql)
@@ -213,7 +214,7 @@ def alert_where(
         clauses.append("a.raw::text ILIKE %s")
         params.append("%curl%")
     elif filter_preset == "non_http":
-        clauses.append("a.parsed_details->>'log_type' != 'http'")
+        clauses.append("COALESCE(a.parsed_details->>'log_type', '') != 'http'")
     if time_preset and not (time_from and str(time_from).strip()):
         deltas = {
             "1h": timedelta(hours=1),
@@ -282,7 +283,7 @@ MALICIOUS_URI_RX = re.compile(
     r'/cgi-bin/|'
     r'/etc/(?:passwd|hosts|shadow|issue|group)|'
     r'/\.(?!well-known[/?#]|$)[a-zA-Z0-9_.-]+|'
-    r'/(?:[^/]+/)*(?:gcp|firebase|google-(?:services|key)|aws|boto|azure-pipelines|bitbucket-pipelines|docker-compose|service-account|appsettings|_?env\d*)[^/]*\.(?:json|ya?ml|cfg|properties|template)|'
+    r'/(?:gcp|firebase|google-(?:services|key)|aws|boto|azure-pipelines|bitbucket-pipelines|docker-compose|service-account|appsettings|_?env\d*)[^/]*\.(?:json|ya?ml|cfg|properties|template)|'
     r'^/[^/]+\.(?:json|ya?ml|cfg|properties|template|key|boto|htpasswd)(?:\?|$)|'
     r'/(?:db|database|websql|dbweb|geoserver|jmx-console|web-console|jboss|invoker|coldfusion|cfide|cobbler(?:_api)?|uploadedfiles?|filemanager|cache_template|esp/cms_changeDeviceContext|avi/avigui)(?:/|$)|'
     r'/(?:icons/|custom_403\.html)|'

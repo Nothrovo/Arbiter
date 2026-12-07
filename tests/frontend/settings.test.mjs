@@ -107,14 +107,12 @@ test('exclusion rules normalize defensively and expose labels for the settings p
 
 test('router resolves the settings, wazuh-queries, and error-codes destinations and rejects unknown pages', async () => {
   const {parseRoute} = await import('../../app/static/js/router.js');
-  const {normalizeOllamaBaseUrl} = await import('../../app/static/js/features/settings/model.js');
   const {buildWazuhQueries} = await import('../../app/static/js/features/wazuh-queries/model.js');
   const {ERROR_CODES, ERROR_CODE_SECTIONS, filterErrorCodeSections} = await import('../../app/static/js/features/error-codes/model.js');
   assert.equal(parseRoute('#/settings?tenant=all').page, 'settings');
   assert.equal(parseRoute('#/wazuh-queries?tenant=all').page, 'wazuh-queries');
   assert.equal(parseRoute('#/error-codes?tenant=all').page, 'error-codes');
   assert.equal(parseRoute('#/settings-does-not-exist').page, 'not-found');
-  assert.equal(normalizeOllamaBaseUrl('http://192.168.30.178:11434/api/generate'), 'http://192.168.30.178:11434');
   const built = buildWazuhQueries({severity: '7-11', agent_name: 'web-01', keyword: '/etc/hosts'});
   assert.match(built.dql, /rule\.level >= 7 and rule\.level <= 11/);
   assert.match(built.dql, /agent\.name : "web-01"/);
@@ -162,4 +160,48 @@ test('garnet is the default palette, dark/light themes remain available, and uti
   const shellCss = readFileSync(new URL('app/static/styles/shell.css', root), 'utf8');
   assert.match(shellCss, /\.app-shell\.is-login-gate[\s\S]*grid-template-columns:minmax\(0,1fr\)/);
   assert.match(shellCss, /\.login-card\{/);
+});
+
+test('P0 regression: fail-closed client auth, tenant dialog label intact, no undefined sidecar form or lastPattern', () => {
+  const settingsView = readFileSync(new URL('app/static/js/features/settings/view.js', root), 'utf8');
+  assert.match(settingsView, /async function testIntelSidecar\(button\)\s*\{\s*const form = root\.querySelector\('#settings-form'\);/);
+
+  const exclusionDialog = readFileSync(new URL('app/static/js/ui/exclusion-dialog.js', root), 'utf8');
+  assert.doesNotMatch(exclusionDialog, /\blastPattern\b/);
+
+  const appJs = readFileSync(new URL('app/static/js/app.js', root), 'utf8');
+  assert.match(appJs, /\.icon-button\[data-close-tenant-scope\]/);
+  assert.match(appJs, /Boolean\(currentUser&&currentUser\.role==='admin'\)/);
+  assert.doesNotMatch(appJs, /catch\{\s*currentUser=\{username:'admin'/);
+});
+
+test('P2 & AI-removal regression: ai-triage removed cleanly, retry avoids mount recursion, policy labels valid', async () => {
+  const {parseRoute} = await import('../../app/static/js/router.js');
+  assert.equal(parseRoute('#/ai-triage').page, 'not-found');
+
+  const html = readFileSync(new URL('app/index.html', root), 'utf8');
+  assert.doesNotMatch(html, /#\/ai-triage/);
+
+  const settingsView = readFileSync(new URL('app/static/js/features/settings/view.js', root), 'utf8');
+  assert.doesNotMatch(settingsView, /\/api\/ai\/test|normalizeOllamaBaseUrl/);
+
+  const realtimeView = readFileSync(new URL('app/static/js/features/realtime/view.js', root), 'utf8');
+  assert.doesNotMatch(realtimeView, /retry'\)\?\.addEventListener\('click',\s*\(\)\s*=>\s*\{[^}]*mount\(ctx\)/);
+
+  const pullView = readFileSync(new URL('app/static/js/features/pull/view.js', root), 'utf8');
+  assert.doesNotMatch(pullView, /retry'\)\?\.addEventListener\('click',\s*\(\)\s*=>\s*mount\(ctx\)/);
+
+  const statsRender = readFileSync(new URL('app/static/js/features/stats/render.js', root), 'utf8');
+  assert.doesNotMatch(statsRender, /id="btn-clear-secondary-drilldown"/);
+
+  const triageView = readFileSync(new URL('app/static/js/features/triage/view.js', root), 'utf8');
+  assert.doesNotMatch(triageView, /aman dibagikan/i);
+
+  const appJs = readFileSync(new URL('app/static/js/app.js', root), 'utf8');
+  assert.match(appJs, /rtToggle\.hidden=!isAdmin/);
+  assert.match(appJs, /if\(!currentRoute\)return;/);
+
+  const {generateStatsCSV} = await import('../../app/static/js/features/stats/model.js');
+  const csv = generateStatsCSV({items: [{key: '=SUM(1,1)', count: 2, percentage: 100}]});
+  assert.match(csv, /"'=SUM\(1,1\)"/);
 });

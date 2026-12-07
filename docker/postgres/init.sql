@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS wazuh.alert_group_members (
     PRIMARY KEY(alert_pk, group_id)
 );
 
+CREATE TABLE IF NOT EXISTS wazuh.app_settings (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Fallback mock table for public.ip_intel_cache so open-source users without IP Intel don't crash
 CREATE TABLE IF NOT EXISTS public.ip_intel_cache (
     ip TEXT PRIMARY KEY,

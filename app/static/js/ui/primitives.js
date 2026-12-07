@@ -26,6 +26,8 @@ const paths = {
   pulse: '<path d="M1.5 8h3l2-5 3 10 2-5h3"/>',
   spark: '<path d="M8 1.5 9.4 6l4.6 1.4L9.4 9 8 13.5 6.6 9 2 7.4 6.6 6z"/><path d="M13 11.5 13.5 13l1.5.5-1.5.5L13 15.5l-.5-1.5L11 13.5l1.5-.5z"/>',
   delete: '<path d="M3 4h10M6 4V2h4v2M5 4v9h6V4"/>',
+  fullscreen: '<path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/>',
+  alert: '<path d="M8 2 1.5 13.5h13zM8 6.5v3.5M8 12h.01"/>',
 };
 export function icon(name) { return `<svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.chevron}</svg>`; }
 export function severity(value) {

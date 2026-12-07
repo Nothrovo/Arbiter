@@ -17,7 +17,8 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+import zlib
+from datetime import datetime, timezone
 from typing import Any
 
 from app.exclusions import normalize_exclusions
@@ -43,12 +44,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "min_rule_level": 7,
         "max_rule_level": None,
     },
-    "ai": {
-        "enabled": False,
-        "base_url": "http://127.0.0.1:11434",
-        "model": "hf.co/XHToken/Spark-X2.6-4B-GGUF:Q4_K_M",
-        "timeout_seconds": 90,
-    },
     "intel": {
         "web_url": "http://localhost:3001",
         "sidecar_url": "",
@@ -69,10 +64,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 _SIDEBAR_VALUES = {"expanded", "collapsed"}
 _INDEX_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._*,-]*$")
 _URL = re.compile(r"^https?://[^\s]+$", re.IGNORECASE)
-_OLLAMA_PATH_SUFFIX_RE = re.compile(
-    r"/(?:api(?:/(?:generate|chat|tags|pull|show|embeddings|embed|version))?|v1(?:/chat/completions|/completions|/models)?)/?$",
-    re.IGNORECASE,
-)
 _LOCAL_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home", ".lab", ".corp", ".intranet", ".localdomain")
 
 
@@ -84,28 +75,44 @@ def _is_local_or_lan_host(host: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(clean)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return False
         cgnat = ipaddress.ip_network("100.64.0.0/10")
         return bool(
             ip.is_loopback
             or ip.is_private
-            or ip.is_link_local
             or (isinstance(ip, ipaddress.IPv4Address) and ip in cgnat)
         )
     except ValueError:
-        # Hostname: allow single-label internal hostnames (e.g. Docker service `ollama` / `host.docker.internal`) or local LAN suffixes
+        # Hostname: allow single-label internal hostnames (e.g. Docker service `host.docker.internal`) or local LAN suffixes
         return "." not in clean or clean.endswith(_LOCAL_HOST_SUFFIXES)
 
 
-def normalize_ollama_base_url(value: Any) -> str:
-    """Normalize an Ollama base URL (stripping /api/generate etc.) and verify it is loopback or private LAN."""
-    raw = str(value or "").strip() or "http://127.0.0.1:11434"
-    cleaned = raw.rstrip("/")
-    cleaned = _OLLAMA_PATH_SUFFIX_RE.sub("", cleaned).rstrip("/")
-    parsed = urllib.parse.urlparse(cleaned)
+def _reject_link_local_url(url: str) -> None:
+    """Reject link-local / Cloud IMDS addresses such as 169.254.169.254."""
+    parsed = urllib.parse.urlparse(str(url or "").strip())
     host = (parsed.hostname or "").strip().lower()
-    if parsed.scheme not in {"http", "https"} or not _is_local_or_lan_host(host):
-        raise ValueError("AI lokal hanya boleh memakai http://localhost, IP loopback, atau IP jaringan lokal (LAN).")
-    return cleaned
+    if not host:
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip.is_link_local:
+        raise ValueError("Alamat link-local / IMDS tidak diizinkan.")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so allowlisted endpoints cannot pivot."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirect HTTP tidak diizinkan.",
+            headers,
+            fp,
+        )
 
 
 def normalize_sidecar_urls(value: Any) -> str:
@@ -248,20 +255,7 @@ def validate_settings(payload: dict[str, Any], current: dict[str, Any] | None = 
         if (min_rule_level, max_rule_level) != (prev_min, prev_max):
             realtime["last_pull_at"] = ""
 
-    ai = settings.get("ai")
-    if not isinstance(ai, dict):
-        raise ValueError("Bagian ai tidak valid.")
-    ai["enabled"] = _boolean(ai.get("enabled", False), "ai.enabled")
-    base_url = _text(ai.get("base_url"), "ai.base_url", 300) or "http://127.0.0.1:11434"
-    ai["base_url"] = normalize_ollama_base_url(base_url)
-    ai["model"] = _text(ai.get("model"), "ai.model", 200) or DEFAULT_SETTINGS["ai"]["model"]
-    try:
-        ai_timeout = int(ai.get("timeout_seconds", 90))
-    except (TypeError, ValueError):
-        raise ValueError("ai.timeout_seconds harus berupa angka.") from None
-    if not 10 <= ai_timeout <= 180:
-        raise ValueError("Timeout AI harus antara 10 dan 180 detik.")
-    ai["timeout_seconds"] = ai_timeout
+    settings.pop("ai", None)
 
     intel = settings.get("intel")
     if not isinstance(intel, dict):
@@ -324,6 +318,7 @@ def validate_settings(payload: dict[str, Any], current: dict[str, Any] | None = 
 def redact_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Return a client-safe view; passwords never leave the server."""
     result = copy.deepcopy(settings)
+    result.pop("ai", None)
     wazuh = result.setdefault("wazuh", {})
     password_enc = wazuh.pop("password_enc", "") or ""
     wazuh.pop("password", None)
@@ -348,9 +343,15 @@ def redact_settings(settings: dict[str, Any]) -> dict[str, Any]:
 def load_document(conn, key: str, default: Any = None) -> Any:
     """Read one local JSON document from wazuh.app_settings."""
     try:
-        row = conn.execute(
-            "SELECT value FROM wazuh.app_settings WHERE key = %s", (key,)
-        ).fetchone()
+        if callable(getattr(conn, "transaction", None)):
+            with conn.transaction():
+                row = conn.execute(
+                    "SELECT value FROM wazuh.app_settings WHERE key = %s", (key,)
+                ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT value FROM wazuh.app_settings WHERE key = %s", (key,)
+            ).fetchone()
     except Exception:
         return default
     if not row:
@@ -557,6 +558,7 @@ def test_wazuh_connection(
     base = str(indexer_url or "").strip().rstrip("/")
     if not base or not _URL.match(base):
         raise ValueError("URL Wazuh Indexer belum diatur atau tidak valid.")
+    _reject_link_local_url(base)
     pattern = str(index_pattern or "wazuh-alerts-*").strip()
     if not _INDEX_PATTERN.match(pattern):
         raise ValueError("Pola indeks tidak valid.")
@@ -581,26 +583,10 @@ def test_wazuh_connection(
 
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
         *([urllib.request.HTTPSHandler(context=context)] if context else []),
     )
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            body = response.read(1024 * 1024)
-            status = response.status
-    except urllib.error.HTTPError as error:
-        detail = _http_error_reason(error)
-        if error.code in (401, 403):
-            raise ValueError("Autentikasi Wazuh Indexer ditolak. Periksa username dan password.") from None
-        if error.code == 404:
-            raise ValueError("Indeks tidak ditemukan. Periksa pola indeks Wazuh.") from None
-        raise ValueError(f"Wazuh Indexer menolak permintaan (HTTP {error.code}).{detail}") from None
-    except urllib.error.URLError as error:
-        reason = str(getattr(error, "reason", ""))
-        if isinstance(getattr(error, "reason", None), ssl.SSLError) or "certificate" in reason.lower():
-            raise ValueError("TLS gagal diverifikasi. Periksa sertifikat atau matikan verifikasi TLS untuk lab lokal.") from None
-        raise ValueError("Tidak dapat terhubung ke Wazuh Indexer. Periksa URL dan jaringan.") from None
-    except TimeoutError:
-        raise ValueError("Koneksi ke Wazuh Indexer melebihi batas waktu.") from None
+    status, body = _wazuh_request(opener, request, timeout)
 
     try:
         parsed = json.loads(body.decode("utf-8") or "{}")
@@ -617,8 +603,32 @@ def test_wazuh_connection(
     }
 
 
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int = 64 * 1024 * 1024) -> bytes:
+    """Decompress gzip payload while enforcing a hard output size cap."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks: list[bytes] = []
+    total = 0
+    view = memoryview(raw)
+    step = 65536
+    for offset in range(0, len(view), step):
+        chunk = decompressor.decompress(view[offset : offset + step], max_bytes - total + 1)
+        total += len(chunk)
+        if total > max_bytes or decompressor.unconsumed_tail:
+            raise ValueError("Respons Wazuh Indexer melebihi batas ukuran maksimum.")
+        if chunk:
+            chunks.append(chunk)
+    tail = decompressor.flush()
+    total += len(tail)
+    if total > max_bytes:
+        raise ValueError("Respons Wazuh Indexer melebihi batas ukuran maksimum.")
+    if tail:
+        chunks.append(tail)
+    return b"".join(chunks)
+
+
 def _wazuh_opener(indexer_url: str, username: str, password: str, verify_tls: bool):
-    """Build a ProxyHandler-free opener with optional basic auth + TLS control."""
+    """Build a ProxyHandler-free, redirect-blocking opener with optional TLS control."""
+    _reject_link_local_url(indexer_url)
     context = None
     if indexer_url.lower().startswith("https://"):
         context = ssl.create_default_context()
@@ -627,6 +637,7 @@ def _wazuh_opener(indexer_url: str, username: str, password: str, verify_tls: bo
             context.verify_mode = ssl.CERT_NONE
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
         *([urllib.request.HTTPSHandler(context=context)] if context else []),
     )
 
@@ -644,7 +655,7 @@ def _wazuh_request(opener, request, timeout: float) -> tuple[int, bytes]:
                 except AttributeError:
                     encoding = ""
             if "gzip" in encoding:
-                raw = gzip.decompress(raw)
+                raw = _decompress_gzip_bounded(raw)
             return response.status, raw
     except urllib.error.HTTPError as error:
         detail = _http_error_reason(error)
@@ -724,6 +735,7 @@ def wazuh_search(
     base = str(indexer_url or "").strip().rstrip("/")
     if not base or not _URL.match(base):
         raise ValueError("URL Wazuh Indexer belum diatur atau tidak valid.")
+    _reject_link_local_url(base)
     pattern = str(index_pattern or "wazuh-alerts-*").strip()
     if not _INDEX_PATTERN.match(pattern):
         raise ValueError("Pola indeks tidak valid.")
@@ -843,6 +855,7 @@ def wazuh_count(
     base = str(indexer_url or "").strip().rstrip("/")
     if not base or not _URL.match(base):
         raise ValueError("URL Wazuh Indexer belum diatur atau tidak valid.")
+    _reject_link_local_url(base)
     pattern = str(index_pattern or "wazuh-alerts-*").strip()
     if not _INDEX_PATTERN.match(pattern):
         raise ValueError("Pola indeks tidak valid.")

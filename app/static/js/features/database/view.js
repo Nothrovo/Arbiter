@@ -305,7 +305,7 @@ export async function mount(ctx) {
 
     const action = btn.dataset.action;
 
-    if (action === 'refresh-status') {
+    if (action === 'refresh-status' || action === 'retry') {
       btn.disabled = true;
       if (await loadStatus()) notify('Status database diperbarui.', 'info');
       btn.disabled = false;

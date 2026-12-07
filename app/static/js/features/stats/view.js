@@ -266,8 +266,10 @@ export function mount(ctx) {
       renderView();
     }
     if (e.target.id === 'stats-select-all-secondary') {
-      if (e.target.checked && currentData?.secondary_breakdown) {
-        currentData.secondary_breakdown.forEach(sb => selectedSecondaryKeys.add(sb.key));
+      if (e.target.checked) {
+        root.querySelectorAll('[data-select-secondary-key]').forEach(cb => {
+          if (cb.dataset.selectSecondaryKey) selectedSecondaryKeys.add(cb.dataset.selectSecondaryKey);
+        });
       } else {
         selectedSecondaryKeys.clear();
       }
@@ -362,7 +364,7 @@ export function mount(ctx) {
       updateRoute({facet: null, facet_value: null, secondary_facet: null, secondary_facet_value: null});
       return;
     }
-    if (btn.id === 'btn-clear-secondary-drilldown') {
+    if (btn.dataset.statsAction === 'clear-secondary-drilldown') {
       updateRoute({secondary_facet: null, secondary_facet_value: null});
       return;
     }
@@ -609,10 +611,11 @@ export function mount(ctx) {
       try {
         const pks = await resolveAlertIdsForSecondaryKeys(keys, activeSpotterMode);
         if (pks.length) {
-          await json(apiURL('/api/alerts/batch-review', {tenant: query.tenant}), {
+          const activeTenants = tenantValues(query);
+          await json(apiURL('/api/alerts/batch-review', {tenant: activeTenants}), {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({alert_ids: pks, is_reviewed: true, tenant: query.tenant}),
+            body: JSON.stringify({alert_ids: pks, is_reviewed: true, tenant: activeTenants}),
             signal,
           });
           selectedSecondaryKeys.clear();
@@ -688,10 +691,11 @@ export function mount(ctx) {
       const isRev = btn.dataset.statsAction === 'batch-review';
       btn.disabled = true;
       try {
-        await json(apiURL('/api/alerts/batch-review', {tenant: query.tenant}), {
+        const activeTenants = tenantValues(query);
+        await json(apiURL('/api/alerts/batch-review', {tenant: activeTenants}), {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({alert_ids: ids, is_reviewed: isRev, tenant: query.tenant}),
+          body: JSON.stringify({alert_ids: ids, is_reviewed: isRev, tenant: activeTenants}),
           signal,
         });
         selectedIds.clear();

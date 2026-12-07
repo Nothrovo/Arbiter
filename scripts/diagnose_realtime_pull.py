@@ -30,6 +30,12 @@ def _fmt(value: object) -> str:
     return "-" if value is None or value == "" else str(value)
 
 
+def _row_val(row: object, key: str, idx: int) -> Any:
+    if isinstance(row, dict):
+        return row.get(key)
+    return row[idx]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Diagnose Realtime pull counts (read-only).")
     parser.add_argument(
@@ -48,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
 
     with get_db() as conn:
         stored = load_settings(conn)
-        db_total = conn.execute("SELECT count(*) FROM wazuh.alerts").fetchone()[0]
+        total_row = conn.execute("SELECT count(*) AS n FROM wazuh.alerts").fetchone()
+        db_total = int(_row_val(total_row, "n", 0) or 0) if total_row is not None else 0
         db_levels = conn.execute(
             """
             SELECT rule_level, count(*) AS n
@@ -112,10 +119,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with get_db() as conn:
             row = conn.execute(
-                "SELECT count(*) FROM wazuh.alerts WHERE alert_id = ANY(%s)",
+                "SELECT count(*) AS n FROM wazuh.alerts WHERE alert_id = ANY(%s)",
                 (ids,),
             ).fetchone()
-        return int(row[0] if row else 0)
+        return int(_row_val(row, "n", 0) or 0) if row is not None else 0
 
     all_ids = _ids(all_time)
     win_ids = _ids(last_window)
@@ -125,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     print("=== Arbiter DB ===")
     print(f"total alert di DB : {db_total}")
     for row in db_levels:
-        print(f"  rule.level {_fmt(row[0])}: {row[1]}")
+        print(f"  rule.level {_fmt(_row_val(row, 'rule_level', 0))}: {_row_val(row, 'n', 1)}")
     print()
     print("=== Dedup terhadap DB ===")
     print(f"semua waktu   : {all_existing}/{len(all_ids)} sudah ada di DB, {len(all_ids) - all_existing} baru")

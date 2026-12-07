@@ -7,33 +7,39 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      PORT: 8000
-      DATABASE_URL: ${DATABASE_URL:-postgresql://arbiter@127.0.0.1:5432/abuseip}
-      REMOTE_DATABASE_URL: ${REMOTE_DATABASE_URL:-postgresql://arbiter@192.168.1.50:5432/abuseip}
+      PORT: ${PORT:-8000}
+      HOST: ${HOST:-0.0.0.0}
+      ACTIVE_DB_PROFILE: ${ACTIVE_DB_PROFILE:-local}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-arbiter}:${POSTGRES_PASSWORD:-arbiter_local_dev}@127.0.0.1:5432/${POSTGRES_DB:-arbiter}}
+      REMOTE_DATABASE_URL: ${REMOTE_DATABASE_URL:-}
       ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      INTEL_SIDECAR_URL: ${INTEL_SIDECAR_URL:-}
+      ARBITER_ADMIN_USER: ${ARBITER_ADMIN_USER:-admin}
+      ARBITER_ADMIN_PASSWORD: ${ARBITER_ADMIN_PASSWORD:-}
       ARBITER_SECRET_KEY: ${ARBITER_SECRET_KEY:-}
-      ARBITER_SECRET_KEY_FILE: /data/secret.key
+      ARBITER_SECRET_KEY_FILE: ${ARBITER_SECRET_KEY_FILE:-/data/secret.key}
     volumes:
       - arbiter_secrets:/data
 
   # Standalone PostgreSQL container (for users without local Postgres)
-  # Run with: docker compose --profile standalone up -d
+  # Run with: docker compose --profile standalone up -d --build
   db:
     image: postgres:16-alpine
     container_name: arbiter-db
     profiles: ["standalone"]
     restart: unless-stopped
     environment:
-      POSTGRES_DB: arbiter
-      POSTGRES_USER: arbiter
-      POSTGRES_PASSWORD: PASSWORD_BARU_KUAT
+      POSTGRES_DB: ${POSTGRES_DB:-arbiter}
+      POSTGRES_USER: ${POSTGRES_USER:-arbiter}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arbiter_local_dev}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_BIND:-127.0.0.1}:5432:5432"
     volumes:
       - arbiter_pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U arbiter -d arbiter"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-arbiter} -d $${POSTGRES_DB:-arbiter}"]
       interval: 5s
       timeout: 3s
       retries: 10

@@ -85,7 +85,6 @@ export function openExclusionDialog({
     button.addEventListener('click', close, {once: true});
   });
 
-  patternInput.addEventListener('input', () => { lastPattern = patternInput.value; });
   fieldSelect.addEventListener('change', () => {
     const next = fieldSelect.value;
     const mapped = values[next];

@@ -233,7 +233,7 @@ test('single subcategory drill-down mode is a distinct inspection level: filters
   const overviewRows = overviewHtml.match(/<tr class="[^"]*">\s*<td style="width:40px;">/g) || [];
   assert.equal(overviewRows.length, 10, 'Overview must display Top 10 items');
   assert.match(overviewHtml, /data-stats-action="toggle-all-secondary"/, 'Overview must show Top 10 disclosure toggle');
-  assert.doesNotMatch(overviewHtml, /id="btn-clear-secondary-drilldown"/, 'Overview must not have single drilldown clear button');
+  assert.doesNotMatch(overviewHtml, /data-stats-action="clear-secondary-drilldown"/, 'Overview must not have single drilldown clear button');
 
   // 2. In Level 2 (Single subcategory drill-down): Focused inspection applies
   const drilldownHtml = statsResults(data, queryWithDrill, {showAllSecondary: false});
@@ -244,7 +244,7 @@ test('single subcategory drill-down mode is a distinct inspection level: filters
   // Rule 8: <= 10 items must not show disclosure button
   assert.doesNotMatch(drilldownHtml, /data-stats-action="toggle-all-secondary"/, 'Single subcategory drill-down must omit Top 10 disclosure toggle');
   // Header provides explicit action to return to Level 1
-  assert.match(drilldownHtml, /id="btn-clear-secondary-drilldown"/, 'Must provide clear restore button in header');
+  assert.match(drilldownHtml, /data-stats-action="clear-secondary-drilldown"/, 'Must provide clear restore button in header');
   assert.match(drilldownHtml, /Tampilkan Semua Sub-kategori \(15\)/);
 });
 

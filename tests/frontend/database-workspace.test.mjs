@@ -10,7 +10,7 @@ import {normalizeSidebarState, readSidebarState, writeSidebarState, toggleSideba
 import {THEMES, DEFAULT_THEME, getTheme, applyTheme, clearStoredTheme, saveAccountTheme, themeInfo} from '../../app/static/js/ui/theme.js';
 
 // Execute the real shell without booting feature mounts, timers or networking.
-const source=readFileSync(new URL('../../app/static/js/app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace('router.start();health();tenants();loadWorkspaceSettings();checkPullActivity();setInterval(()=>{health();checkPullActivity();},15000);','');
+const source=readFileSync(new URL('../../app/static/js/app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace('router.start();checkPullActivity();setInterval(()=>{health();checkPullActivity();},15000);','');
 function shell(){
   const nodes=new Map(), links=['triage','incidents'].map(page=>({dataset:{page},href:''}));
   const node=()=>({innerHTML:'',textContent:'',title:'',dataset:{},elements:{all:{}},classList:{contains:()=>false,remove(){},add(){},toggle(){}},setAttribute(){},addEventListener(){},querySelectorAll:()=>[],querySelector:()=>node(),close(){},style:{}});

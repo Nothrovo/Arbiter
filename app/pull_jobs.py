@@ -23,6 +23,8 @@ from app.database import get_db, ingest_alerts_batch, ingest_alert_with_dedup
 from app.settings import _normalize_wazuh_timestamp, wazuh_count, wazuh_search
 
 MAX_JOBS = 20
+MAX_ACTIVE_JOBS = 3
+MAX_WINDOWS = 90
 MAX_DOCS_LIMIT = 100000
 PAGE_SIZE_DEFAULT = 2000
 PAGE_SIZE_LIMIT = 10000
@@ -106,13 +108,20 @@ def start_pull_job(config: dict[str, Any]) -> str:
         raise ValueError(f"page_size harus antara 50 dan {PAGE_SIZE_LIMIT}.")
     if page_size > max_docs:
         page_size = max_docs
-    chunk_days = int(config.get("chunk_days") if config.get("chunk_days") is not None else 1)
+    try:
+        chunk_days = int(config.get("chunk_days") if config.get("chunk_days") is not None else 1)
+    except (TypeError, ValueError):
+        raise ValueError("chunk_days harus berupa angka.") from None
     if not 0 <= chunk_days <= 30:
         raise ValueError("chunk_days harus antara 0 dan 30.")
 
     since = str(config.get("time_from") or "").strip()
     until = str(config.get("time_to") or "").strip()
     windows = _build_windows(since, until, chunk_days)
+    if len(windows) > MAX_WINDOWS:
+        raise ValueError(
+            f"Terlalu banyak jendela waktu ({len(windows)}). Maksimal {MAX_WINDOWS} jendela; perbesar chunk_days atau persempit rentang."
+        )
 
     job_id = str(uuid.uuid4())
     job: dict[str, Any] = {
@@ -146,6 +155,9 @@ def start_pull_job(config: dict[str, Any]) -> str:
         "_config": {**config, "max_docs": max_docs, "page_size": page_size, "_windows": windows},
     }
     with _LOCK:
+        active_count = sum(1 for item in _JOBS.values() if item.get("status") in ("queued", "running"))
+        if active_count >= MAX_ACTIVE_JOBS:
+            raise ValueError(f"Maksimal {MAX_ACTIVE_JOBS} job pengambilan alert dapat berjalan bersamaan.")
         if len(_JOBS) >= MAX_JOBS:
             finished = [key for key, item in _JOBS.items() if item.get("status") in ("done", "error", "cancelled")]
             for key in finished[: max(1, len(_JOBS) - MAX_JOBS + 1)]:
@@ -301,8 +313,14 @@ def _run_job(job: dict[str, Any]) -> None:
                     pool.submit(pull_window, index, window_from, window_until)
                     for index, (window_from, window_until) in enumerate(windows)
                 ]
-                for future in futures:
-                    future.result()
+                try:
+                    for future in futures:
+                        future.result()
+                except Exception:
+                    cancel.set()
+                    for pending in futures:
+                        pending.cancel()
+                    raise
 
         if cancel.is_set():
             job["status"] = "cancelled"

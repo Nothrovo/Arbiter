@@ -36,7 +36,7 @@ export async function mount(ctx) {
     const seconds = settings.realtime.mode === 'daily'
       ? 300
       : Number(settings.realtime.interval_seconds) || 30;
-    timer = setInterval(() => { pull(); }, seconds * 1000);
+    timer = setInterval(() => { if (!signal?.aborted) pull(); }, seconds * 1000);
   }
 
   function render() {
@@ -64,7 +64,6 @@ export async function mount(ctx) {
         </div>
         <div class="page-actions">
           <a class="button" href="#/settings">${icon('settings')} Pengaturan Wazuh</a>
-          <a class="button" href="#/ai-triage">${icon('spark')} AI Triage</a>
           <button class="button primary" data-action="pull" type="button" ${pulling || !configured ? 'disabled' : ''}>${icon('refresh')} Pull sekarang</button>
         </div>
       </header>
@@ -348,18 +347,22 @@ export async function mount(ctx) {
     }
   }, {signal});
 
-  root.innerHTML = loadingRows(4);
-  try {
-    const body = await json('/api/settings', {signal, timeout: 15000});
-    settings = normalizeSettings(body.settings);
-    render();
-    schedule();
-    if (settings.realtime.enabled && settings.wazuh.indexer_url) pull();
-  } catch (error) {
-    if (error.name === 'AbortError') return;
-    root.innerHTML = `<header class="page-header"><div class="page-heading"><h1>Realtime</h1></div></header>${errorState('Monitor realtime belum dapat dimuat dari workspace lokal.')}`;
-    root.querySelector('[data-action=retry]')?.addEventListener('click', () => { root.innerHTML = loadingRows(4); mount(ctx); }, {signal});
+  async function load() {
+    root.innerHTML = loadingRows(4);
+    try {
+      const body = await json('/api/settings', {signal, timeout: 15000});
+      settings = normalizeSettings(body.settings);
+      render();
+      schedule();
+      if (settings.realtime.enabled && settings.wazuh.indexer_url) pull();
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      root.innerHTML = `<header class="page-header"><div class="page-heading"><h1>Realtime</h1></div></header>${errorState('Monitor realtime belum dapat dimuat dari workspace lokal.')}`;
+      root.querySelector('[data-action=retry]')?.addEventListener('click', () => { load(); }, {signal});
+    }
   }
+
+  await load();
 
   return () => {
     clearInterval(timer);

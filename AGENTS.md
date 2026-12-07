@@ -98,7 +98,6 @@ Sidebar groups: **Investigasi**, **Analitik**, **Telemetri**, **Referensi**, **S
 | `#/triage` | Alert queue with sidebar inspector. Default home. |
 | `#/flags` | Flag & rule-tuning tracker |
 | `#/incidents/:id` | Case editor: evidence grouping, analysis, conclusion, recommendation |
-| `#/ai-triage` | Local AI / deterministic TP-FP triage with daily 17:00 WIB window |
 | `#/stats` | Multi-dimensional pivot charts and drill-down |
 | `#/monitoring` | Reviewer workload and contribution |
 | `#/audit` | Report audit log: author, time, export status |

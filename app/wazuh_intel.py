@@ -124,7 +124,7 @@ _ACTIVE_RESPONSE_RE = re.compile(r"active-response/[^\s:]+:\s*(\{.*\})\s*$", re.
 _TRAVERSAL_PAYLOAD_RE = re.compile(
     r"(?i)(?:"
     r"(?:\.|%2e|%252e){2}(?:/|\\|%2f|%5c|%252f|%255c)|"
-    r"/cgi-bin/(?:[^\s\"']*?(?:\.|%2e)|setup\.cgi)|"
+    r"/cgi-bin/(?:[^\s\"']{0,256}(?:\.|%2e)|setup\.cgi)|"
     r"/(?:etc/(?:passwd|hosts|shadow|issue|group)|proc/self|bin/(?:sh|bash)|windows/win\.ini)"
     r")"
 )
@@ -254,6 +254,8 @@ def extract_active_response(alert: dict[str, Any]) -> dict[str, Any]:
                     payload = parsed
 
     groups = alert.get("rule_groups") or as_dict(alert.get("rule")).get("groups") or []
+    if not isinstance(groups, list):
+        groups = []
     detected = (
         bool(data.get("command"))
         or "active-response/" in full_log
@@ -270,6 +272,12 @@ def extract_active_response(alert: dict[str, Any]) -> dict[str, Any]:
     rule = as_dict(payload.get("rule"))
     origin_data = as_dict(payload.get("data"))
     origin_agent = as_dict(payload.get("agent"))
+    raw_level = rule.get("level")
+    try:
+        safe_level = 0 if raw_level is None or isinstance(raw_level, bool) else int(raw_level)
+    except (TypeError, ValueError):
+        safe_level = 0
+    raw_mitre = as_dict(rule.get("mitre")).get("id")
     return {
         "is_active_response": True,
         "command": clean_val(data.get("command")),
@@ -277,10 +285,10 @@ def extract_active_response(alert: dict[str, Any]) -> dict[str, Any]:
         "origin": {
             "alert_id": clean_val(payload.get("id")),
             "rule_id": clean_val(rule.get("id")),
-            "rule_level": int(rule.get("level") or 0) if rule.get("level") is not None else 0,
+            "rule_level": safe_level,
             "description": clean_val(rule.get("description")),
             "groups": rule.get("groups") if isinstance(rule.get("groups"), list) else [],
-            "mitre_ids": as_dict(rule.get("mitre")).get("id") or [],
+            "mitre_ids": raw_mitre if isinstance(raw_mitre, list) else [],
             "source_ip": valid_ip(origin_data.get("srcip") or origin_data.get("src_ip") or origin_data.get("source_ip")),
             "agent_name": clean_val(origin_agent.get("name")),
             "agent_ip": valid_ip(origin_agent.get("ip")),

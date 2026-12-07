@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 import re
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -27,26 +30,19 @@ from app.auth import (
     create_user,
     delete_user,
     get_user,
+    get_user_with_version,
     list_users,
+    revoke_user_sessions,
     set_user_theme,
     update_user,
     verify_session_token,
 )
 from app.config import HOST, PORT
-from app.ai_triage import (
-    AI_TRIAGE_LAST_KEY,
-    AI_TRIAGE_STATE_KEY,
-    current_wib_window_key,
-    get_triage_state_key,
-    merge_triage_groups,
-    safe_alerts,
-    test_ollama,
-    triage_with_fallback,
-    wib_window_key,
-)
-from app.core import normalize_alert, suggestions_with_fallback
+from app.core import normalize_alert
+from app.wazuh_intel import correlate_alerts
 from app.exclusions import (
     MAX_EXCLUSION_RULES,
+    escape_like,
     normalize_exclusion_rule,
     parse_wazuh_exclusion,
     with_exclusions,
@@ -74,6 +70,7 @@ from app.exports import (
     generate_markdown_report,
     generate_tsv_table,
     generate_xlsx_workbook,
+    safe_spreadsheet_cell,
 )
 from app.filters import build_filter_sql, parse_filters
 from app.parser import parse_export
@@ -101,8 +98,17 @@ from app.settings import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure tables, schemas, and indices are fully initialized on startup
-    init_database()
+    # Ensure tables, schemas, and indices are fully initialized on startup.
+    # Retry transiently when booting alongside standalone PostgreSQL.
+    max_attempts = 15 if PORT != 0 else 1
+    for attempt in range(max_attempts):
+        try:
+            init_database()
+            break
+        except Exception:
+            if attempt >= max_attempts - 1:
+                raise
+            await asyncio.sleep(1)
     try:
         with get_db() as conn:
             migrate_settings(conn)
@@ -132,19 +138,54 @@ def _extract_request_user(request: Request) -> dict[str, Any] | None:
         return None
     try:
         with get_db() as conn:
-            user = get_user(conn, claims["username"])
+            found = get_user_with_version(conn, claims["username"])
+            if not found:
+                return None
+            user, current_ver = found
+            if int(claims.get("v") or 1) != int(current_ver or 1):
+                return None
             return user
     except Exception:
-        return claims
+        return None
 
 
 _PUBLIC_API_PATHS = {"/api/auth/login", "/api/auth/logout", "/api/auth/me", "/api/health"}
+_ADMIN_ONLY_EXACT_PATHS = {"/api/intel/sidecar/test", "/api/intel/cache/test"}
+
+
+def _same_origin_request(request: Request) -> bool:
+    """Reject cross-origin state-changing requests sent with session cookies."""
+    expected_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    if not expected_host:
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return False
+        parsed = urlparse(origin)
+        return parsed.scheme in {"http", "https"} and parsed.netloc.lower() == expected_host
+    referer = (request.headers.get("referer") or "").strip()
+    if referer:
+        parsed = urlparse(referer)
+        return parsed.scheme in {"http", "https"} and parsed.netloc.lower() == expected_host
+    return True
 
 
 @app.middleware("http")
 async def no_cache_and_auth_middleware(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
+        if (
+            request.method not in {"GET", "HEAD", "OPTIONS"}
+            and SESSION_COOKIE_NAME in request.cookies
+            and "authorization" not in request.headers
+            and "x-arbiter-token" not in request.headers
+            and not _same_origin_request(request)
+        ):
+            return JSONResponse(
+                {"detail": "Permintaan lintas-origin ditolak (CSRF)."},
+                status_code=403,
+            )
         enforce_auth = (
             PORT != 0
             or request.headers.get("x-arbiter-auth-enforce") == "1"
@@ -165,6 +206,7 @@ async def no_cache_and_auth_middleware(request: Request, call_next):
                 path.startswith("/api/auth/users")
                 or path.startswith("/api/database")
                 or (path.startswith("/api/settings") and request.method != "GET")
+                or path in _ADMIN_ONLY_EXACT_PATHS
             )
             if is_admin_only and user.get("role") != "admin":
                 return JSONResponse(
@@ -175,6 +217,13 @@ async def no_cache_and_auth_middleware(request: Request, call_next):
     response = await call_next(request)
     if path == "/" or path.startswith(("/static/js/", "/static/styles/")):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+    )
     return response
 
 
@@ -230,21 +279,30 @@ def get_tenants():
     return {"tenants": rows}
 
 
+MAX_IMPORT_BYTES = 50 * 1024 * 1024
+
+
 def _process_alerts_ingest(raw_alerts: list[dict[str, Any]]) -> dict[str, int]:
     inserted_count = 0
     dedup_count = 0
+    skipped_count = 0
     with get_db() as conn:
         for item in raw_alerts:
-            normalized = normalize_alert(item)
-            inserted, deduped = ingest_alert_with_dedup(conn, normalized)
-            if inserted:
-                inserted_count += 1
-            elif deduped:
-                dedup_count += 1
+            try:
+                with _savepoint(conn):
+                    normalized = normalize_alert(item)
+                    inserted, deduped = ingest_alert_with_dedup(conn, normalized)
+                if inserted:
+                    inserted_count += 1
+                elif deduped:
+                    dedup_count += 1
+            except Exception:
+                skipped_count += 1
     return {
         "parsed": len(raw_alerts),
         "inserted": inserted_count,
         "deduplicated": dedup_count,
+        "skipped": skipped_count,
     }
 
 
@@ -263,9 +321,16 @@ def _tenant_label(tenant: str | list[str] | tuple[str, ...] | None) -> str:
 
 @app.post("/api/import")
 async def import_file(file: UploadFile = File(...)):
-    raw_bytes = await file.read()
+    chunks = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > MAX_IMPORT_BYTES:
+            raise HTTPException(status_code=413, detail="Ukuran file maksimal 50 MB.")
     try:
-        content = raw_bytes.decode("utf-8-sig")
+        content = bytes(chunks).decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise HTTPException(status_code=400, detail="File must be UTF-8 encoded text/JSON") from exc
 
@@ -283,6 +348,8 @@ def import_text(payload: dict[str, Any]):
     content = str(payload.get("content") or payload.get("text") or "").strip()
     if not content:
         raise HTTPException(status_code=400, detail="Content cannot be empty.")
+    if len(content.encode("utf-8")) > MAX_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Ukuran konten teks maksimal 50 MB.")
     try:
         alerts, warnings = parse_export(content)
     except ValueError as exc:
@@ -379,11 +446,12 @@ def _flag_pattern_predicate(pattern: str, pattern_mode: str) -> tuple[str, list[
             "OR a.raw::text ~* %s OR a.parsed_details::text ~* %s)"
         )
         return expr, [pat] * 4
+    escaped_pat = escape_like(pat)
     expr = (
-        "(a.description ILIKE %s OR COALESCE(a.raw->>'full_log', '') ILIKE %s "
-        "OR a.raw::text ILIKE %s OR a.parsed_details::text ILIKE %s)"
+        "(a.description ILIKE %s ESCAPE '\\' OR COALESCE(a.raw->>'full_log', '') ILIKE %s ESCAPE '\\' "
+        "OR a.raw::text ILIKE %s ESCAPE '\\' OR a.parsed_details::text ILIKE %s ESCAPE '\\')"
     )
-    return expr, [f"%{pat}%"] * 4
+    return expr, [f"%{escaped_pat}%"] * 4
 
 
 def _build_flag_scope_where(
@@ -429,12 +497,13 @@ def _build_flag_scope_where(
             clauses.append("a.rule_status = 'done'")
     search_q = str(q or "").strip()
     if search_q:
+        escaped_search_q = escape_like(search_q)
         cols = (
             "a.alert_id", "a.agent_name", "a.rule_id", "a.description",
             "a.source_ip", "a.custom_rule_id", "a.rule_notes", "a.raw::text",
         )
-        clauses.append("(" + " OR ".join(f"{col} ILIKE %s" for col in cols) + ")")
-        params.extend([f"%{search_q}%"] * len(cols))
+        clauses.append("(" + " OR ".join(f"{col} ILIKE %s ESCAPE '\\'" for col in cols) + ")")
+        params.extend([f"%{escaped_search_q}%"] * len(cols))
     if group_by is not None and group_key is not None:
         if group_by not in PIVOT_DEFINITIONS:
             raise HTTPException(status_code=422, detail=f"Parameter pengelompokan '{group_by}' tidak didukung.")
@@ -689,6 +758,8 @@ def _resolve_flag_reviewer_filter(reviewer: str = "") -> str:
 
 def _expire_stale_claims(conn) -> int:
     """PRD Section 3.B Graceful Auto-Release: release claims older than 30 minutes without heartbeat."""
+    if getattr(conn, "_arbiter_profile_mode", "read_write") == "read_only":
+        return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=CLAIM_TIMEOUT_SECONDS)).isoformat()
     try:
         with _savepoint(conn):
@@ -1296,8 +1367,8 @@ def bulk_verdict_by_pattern(
         clauses.append("a.rule_id = %s")
         params.append(rule_id)
     if description:
-        clauses.append("a.description ILIKE %s")
-        params.append(f"%{description}%")
+        clauses.append("a.description ILIKE %s ESCAPE '\\'")
+        params.append(f"%{escape_like(description)}%")
     if source_ip:
         clauses.append("a.source_ip = %s")
         params.append(source_ip)
@@ -1305,8 +1376,9 @@ def bulk_verdict_by_pattern(
         clauses.append("a.agent_name = %s")
         params.append(agent_name)
     if q:
-        clauses.append("(a.description ILIKE %s OR a.raw::text ILIKE %s)")
-        params.extend([f"%{q}%", f"%{q}%"])
+        escaped_q = escape_like(q)
+        clauses.append("(a.description ILIKE %s ESCAPE '\\' OR a.raw::text ILIKE %s ESCAPE '\\')")
+        params.extend([f"%{escaped_q}%", f"%{escaped_q}%"])
 
     where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
     with get_db() as conn:
@@ -1517,7 +1589,10 @@ def enrich_intel(payload: dict[str, Any], tenant: list[str] = Query(default=["al
 
     alert_context: dict[str, Any] | None = None
     if alert_ids:
-        clean_pks = positive_ids(alert_ids)
+        try:
+            clean_pks = positive_ids(alert_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         if clean_pks:
             with get_db() as conn:
                 where_clause = "WHERE a.id = ANY(%s)"
@@ -1872,12 +1947,13 @@ def get_stats(
     metric_expr = "COUNT(*)" if metric == "alerts" else "COALESCE(SUM(COALESCE(a.hit_count, 1)), 0)"
 
     if pivot_by == "pattern":
+        escaped_pat = escape_like(pattern.strip())
         dim_sql = (
             "CASE WHEN ("
-            "a.description ILIKE %s OR a.raw::text ILIKE %s OR a.parsed_details::text ILIKE %s"
+            "a.description ILIKE %s ESCAPE '\\' OR a.raw::text ILIKE %s ESCAPE '\\' OR a.parsed_details::text ILIKE %s ESCAPE '\\'"
             ") THEN 'Cocok pola' ELSE 'Tidak cocok pola' END"
         )
-        dim_params = [f"%{pattern.strip()}%"] * 3
+        dim_params = [f"%{escaped_pat}%"] * 3
     else:
         dim_sql = PIVOT_DEFINITIONS[pivot_by]["sql"]
         dim_params = []
@@ -2429,8 +2505,8 @@ def get_suggestions(
             params,
         ).fetchall()
     candidate_alerts = [{**r, "id": str(r["id"])} for r in rows]
-    groups_list, mode, warning = suggestions_with_fallback(candidate_alerts, enabled=use_local_ai)
-    return {"mode": mode, "warning": warning, "suggestions": groups_list}
+    groups_list = correlate_alerts(candidate_alerts)
+    return {"mode": "local_rules", "warning": None, "suggestions": groups_list}
 
 
 @app.get("/api/realtime/count")
@@ -2461,7 +2537,7 @@ def api_realtime_count():
 
 
 @app.post("/api/realtime/pull")
-def api_realtime_pull(payload: dict[str, Any] | None = Body(default=None)):
+def api_realtime_pull(request: Request, payload: dict[str, Any] | None = Body(default=None)):
     """Pull alerts in the configured severity range from the Wazuh Indexer and ingest them into the active DB.
 
     A manual pull (``force: true``) always runs, regardless of whether the
@@ -2616,14 +2692,18 @@ def api_realtime_pull(payload: dict[str, Any] | None = Body(default=None)):
     deduplicated = 0
     with get_db() as conn:
         for item in docs:
-            normalized = normalize_alert(item)
-            did_insert, did_dedup = ingest_alert_with_dedup(conn, normalized)
-            if did_insert:
-                inserted += 1
-            else:
-                # Covers both signature merges and alerts that already exist by
-                # alert_id/wazuh_id; both are "not new" for reporting purposes.
-                deduplicated += 1
+            try:
+                with _savepoint(conn):
+                    normalized = normalize_alert(item)
+                    did_insert, did_dedup = ingest_alert_with_dedup(conn, normalized)
+                if did_insert:
+                    inserted += 1
+                else:
+                    # Covers both signature merges and alerts that already exist by
+                    # alert_id/wazuh_id; both are "not new" for reporting purposes.
+                    deduplicated += 1
+            except Exception:
+                continue
         # Persist the pull timestamp and any updated severity selection.
         if not custom_range or not custom_time_to:
             stored["realtime"]["last_pull_at"] = now.isoformat()
@@ -2637,8 +2717,10 @@ def api_realtime_pull(payload: dict[str, Any] | None = Body(default=None)):
         else:
             stored["realtime"].pop("range_cursor", None)
             range_cursor_saved = False
-        stored["realtime"]["min_rule_level"] = min_rule_level
-        stored["realtime"]["max_rule_level"] = max_rule_level
+        req_user = getattr(request.state, "user", None)
+        if req_user is None or req_user.get("role") == "admin":
+            stored["realtime"]["min_rule_level"] = min_rule_level
+            stored["realtime"]["max_rule_level"] = max_rule_level
         save_settings(conn, stored)
 
     return {
@@ -2741,941 +2823,6 @@ def api_alert_pull_cancel(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail="Job pengambilan alert tidak ditemukan atau sudah kedaluwarsa.")
     return {"job": job}
-
-
-@app.post("/api/ai/test")
-def api_ai_test(payload: dict[str, Any]):
-    with get_db() as conn:
-        stored = load_settings(conn)
-    ai = stored.get("ai", {})
-    base_url = str(payload.get("base_url") or ai.get("base_url") or "http://127.0.0.1:11434").strip()
-    model = str(payload.get("model") or ai.get("model") or "").strip()
-    if not model:
-        raise HTTPException(status_code=400, detail="Model AI belum diatur.")
-    try:
-        return test_ollama(base_url=base_url, model=model)
-    except ValueError as error:
-        raise HTTPException(status_code=502, detail=str(error)) from None
-
-
-def _safe_saved_filters(raw: Any) -> list[dict[str, str]]:
-    """Decode persisted AI triage filters without failing on legacy state."""
-    try:
-        return parse_filters(raw)
-    except HTTPException:
-        return []
-
-
-def _build_ai_triage_where(
-    tenant: Any,
-    review_status: str,
-    min_rule_level: int,
-    max_rule_level: int | None,
-    filters: Any = None,
-    owner_reviewer: str = "",
-) -> tuple[str, list[Any]]:
-    where, params = alert_where(
-        tenant=tenant,
-        review_status=review_status,
-        filters=filters,
-        owner_reviewer=owner_reviewer,
-    )
-    level_clause = "a.rule_level >= %s"
-    level_params: list[Any] = [min_rule_level]
-    if max_rule_level is not None:
-        level_clause += " AND a.rule_level <= %s"
-        level_params.append(max_rule_level)
-    if where:
-        where = f"{where} AND {level_clause}"
-    else:
-        where = f"WHERE {level_clause}"
-    return where, list(params) + level_params
-
-
-AI_TRIAGE_DEFAULT_BATCH = 500
-AI_TRIAGE_MAX_BATCH = 5000
-
-
-def _ai_triage_scope_signature(
-    tenant: Any,
-    review_status: str,
-    min_rule_level: int,
-    max_rule_level: int | None,
-    group_by: str,
-    filters: list[dict[str, str]] | None = None,
-) -> str:
-    """Stable identity for one triage scope; progress is only reused within it."""
-    return json.dumps({
-        "tenant": sorted(str(item) for item in (tenant or ["all"])),
-        "review_status": review_status,
-        "min_rule_level": min_rule_level,
-        "max_rule_level": max_rule_level,
-        "group_by": group_by,
-        "filters": filters or [],
-    }, sort_keys=True)
-
-
-def _ai_triage_batch_size(value: Any, fallback: int = AI_TRIAGE_DEFAULT_BATCH) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return fallback
-    return max(1, min(AI_TRIAGE_MAX_BATCH, number))
-
-
-def _ai_triage_progress(state: Any, scope_signature: str) -> tuple[list[int], dict[str, Any] | None]:
-    """Return processed alert pks for this exact scope, plus the stored progress."""
-    if not isinstance(state, dict):
-        return [], None
-    progress = state.get("progress")
-    if not isinstance(progress, dict) or progress.get("scope") != scope_signature:
-        return [], None
-    processed = sorted({
-        int(aid) for aid in (progress.get("processed_ids") or [])
-        if str(aid).isdigit()
-    })
-    return processed, progress
-
-
-def _ai_triage_exclude_ids(
-    where: str,
-    params: list[Any],
-    excluded: list[int],
-) -> tuple[str, list[Any]]:
-    """Add a NOT IN guard so a batch only sees alerts not processed yet."""
-    if not excluded:
-        return where, params
-    clause = "NOT (a.id = ANY(%s))"
-    where = f"{where} AND {clause}" if where else f"WHERE {clause}"
-    return where, [*params, excluded]
-
-
-def _ai_triage_candidate_count(conn, where: str, params: list[Any]) -> int:
-    row = conn.execute(f"SELECT count(*) AS n FROM wazuh.alerts a {where}", params).fetchone()
-    return int(row["n"]) if row else 0
-
-
-def _ai_triage_state_candidates(conn, norm_tenants: list[str]) -> list[tuple[str, dict[str, Any]]]:
-    """All persisted triage states relevant to a request, newest-compatible first."""
-    keys = [get_triage_state_key(norm_tenants), AI_TRIAGE_STATE_KEY]
-    pointer = load_document(conn, AI_TRIAGE_LAST_KEY, None)
-    if isinstance(pointer, dict) and str(pointer.get("key") or ""):
-        keys.append(str(pointer["key"]))
-    candidates: list[tuple[str, dict[str, Any]]] = []
-    seen: set[str] = set()
-    for key in keys:
-        if key in seen:
-            continue
-        seen.add(key)
-        state = load_document(conn, key, None)
-        if isinstance(state, dict) and isinstance(state.get("options"), dict):
-            candidates.append((key, state))
-    return candidates
-
-
-def _ai_triage_pick_state(conn, norm_tenants: list[str]) -> tuple[str, dict[str, Any] | None]:
-    candidates = _ai_triage_state_candidates(conn, norm_tenants)
-    if not candidates:
-        return "", None
-    exact_key = get_triage_state_key(norm_tenants)
-    requested = {str(t) for t in norm_tenants}
-
-    def covers(state: dict[str, Any]) -> bool:
-        saved = {str(t) for t in ((state.get("options") or {}).get("tenant") or ["all"])}
-        return "all" in saved or requested.issubset(saved)
-
-    covering = [item for item in candidates if covers(item[1])] or candidates
-
-    def rank(item: tuple[str, dict[str, Any]]) -> tuple[str, int]:
-        key, state = item
-        return str(state.get("saved_at") or ""), 1 if key == exact_key else 0
-
-    return max(covering, key=rank)
-
-
-def _ai_triage_state_matches(state: dict[str, Any], norm_tenants: list[str]) -> bool:
-    options = state.get("options") or {}
-    saved = options.get("tenant") or ["all"]
-    return sorted(str(t) for t in saved) == sorted(str(t) for t in norm_tenants)
-
-
-def _remember_triage_state(conn, state_key: str, state: dict[str, Any]) -> None:
-    save_document(conn, AI_TRIAGE_LAST_KEY, {
-        "key": state_key,
-        "tenant": (state.get("options") or {}).get("tenant"),
-        "saved_at": state.get("saved_at"),
-    })
-
-
-def _ai_triage_read_only(conn, state: dict[str, Any], norm_tenants: list[str]) -> dict[str, Any]:
-    """Render a saved result for a different tenant scope without rewriting it.
-
-    Groups are narrowed to the requested tenants so opening a tenant after an
-    all-tenant run shows that tenant's share of the same saved result.
-    """
-    options = state.get("options") or {}
-    saved_filters = _safe_saved_filters(options.get("filters"))
-    options_out = {**options, "filters": saved_filters}
-    group_list = state.get("groups") if isinstance(state.get("groups"), list) else []
-    saved_ids = [int(aid) for aid in (state.get("alert_ids") or []) if str(aid).isdigit()]
-    wanted_ids = {int(aid) for g in group_list for aid in (g.get("alert_ids") or []) if str(aid).isdigit()}
-    wanted_ids.update(saved_ids)
-    rows: list[Any] = []
-    if wanted_ids:
-        t_clause, t_params = tenant_clause("a", norm_tenants)
-        id_where = f"WHERE a.id = ANY(%s){f' AND {t_clause}' if t_clause else ''}"
-        id_params: list[Any] = [sorted(wanted_ids), *t_params]
-        filter_sql, filter_params = build_filter_sql(saved_filters)
-        if filter_sql:
-            id_where += f" AND {filter_sql}"
-            id_params.extend(filter_params)
-        id_where, id_params = with_exclusions(id_where, id_params, _exclusion_document(conn))
-        rows = conn.execute(
-            f"""SELECT a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip,
-                       a.rule_id, a.rule_level, a.description, a.rule_groups, a.source_ip,
-                       a.mitre_ids, a.cve, a.hit_count, a.log_signature, a.parsed_details,
-                       a.data, COALESCE(a.raw->>'full_log', '') AS full_log
-                FROM wazuh.alerts a {id_where}
-                ORDER BY a.rule_level DESC NULLS LAST, a.timestamp DESC NULLS LAST, a.id DESC""",
-            id_params,
-        ).fetchall()
-    by_id = {str(r["id"]): {**r, "id": str(r["id"])} for r in rows}
-    groups: list[dict[str, Any]] = []
-    for group in group_list:
-        if not isinstance(group, dict):
-            continue
-        ids = [aid for aid in (group.get("alert_ids") or []) if str(aid) in by_id]
-        if not ids:
-            continue
-        groups.append({**group, "alert_ids": ids, "alert_count": len(ids)})
-    final_ids = list(dict.fromkeys(aid for g in groups for aid in g["alert_ids"]))
-    final_alerts = [by_id[aid] for aid in final_ids if aid in by_id]
-    group_by = str(options.get("group_by") or "rule_description")
-    return {
-        "saved": True,
-        "read_only": True,
-        "options": options_out,
-        "progress": None,
-        "result": {
-            "mode": str(state.get("mode") or "local_rules"),
-            "warning": state.get("warning"),
-            "model": state.get("model"),
-            "alert_count": len(final_alerts),
-            "min_rule_level": int(options.get("min_rule_level") or 7),
-            "max_rule_level": options.get("max_rule_level"),
-            "group_by": group_by,
-            "filters": saved_filters,
-            "saved_at": state.get("saved_at"),
-            "window_key": state.get("window_key"),
-            "progress": None,
-            "alerts": safe_alerts(final_alerts, limit=max(len(final_alerts), 1)),
-            "groups": groups,
-        },
-    }
-
-
-def _find_matching_open_ai_group(
-    conn,
-    *,
-    title: str,
-    group_tenant: str,
-    group_win_key: str,
-) -> str | None:
-    """Find an open AI incident group in the same tenant and 17:00 WIB cutoff window."""
-    candidates = conn.execute(
-        """SELECT id, title, created_at
-           FROM wazuh.analysis_groups
-           WHERE source = 'ai' AND status != 'closed' AND title = %s
-           ORDER BY created_at DESC""",
-        (title,),
-    ).fetchall()
-    for cand in candidates:
-        cid = cand["id"]
-        members = conn.execute(
-            """SELECT a.id, a.tenant, a.timestamp
-               FROM wazuh.alert_group_members m
-               JOIN wazuh.alerts a ON a.id = m.alert_pk
-               WHERE m.group_id = %s""",
-            (cid,),
-        ).fetchall()
-        if not members:
-            continue
-        member_tenants = {str(m["tenant"] or "Default") for m in members}
-        if member_tenants != {group_tenant}:
-            continue
-        member_windows = {wib_window_key(m.get("timestamp")) for m in members if wib_window_key(m.get("timestamp"))}
-        cand_win_key = next(iter(member_windows), "") or wib_window_key(cand.get("created_at"))
-        if group_win_key and cand_win_key and group_win_key != cand_win_key:
-            continue
-        return str(cid)
-    return None
-
-
-def _sync_triage_groups_with_saved_incidents(
-    conn,
-    groups: list[dict[str, Any]],
-    alerts_by_id: dict[str, dict[str, Any]],
-) -> None:
-    """If an open AI incident group already exists in the same 17:00 WIB window, auto-append new alerts."""
-    for group in groups:
-        if not isinstance(group, dict):
-            continue
-        ids = [str(aid) for aid in (group.get("alert_ids") or []) if str(aid) in alerts_by_id]
-        pks = [int(aid) for aid in ids if aid.isdigit()]
-        if not pks:
-            continue
-        first_alert = alerts_by_id[ids[0]]
-        group_tenant = str(group.get("tenant") or first_alert.get("tenant") or "Default").strip() or "Default"
-        group_win_key = str(group.get("window_key") or wib_window_key(first_alert.get("timestamp")) or "")
-        title = str(group.get("title") or "").strip()[:200]
-        if not title:
-            continue
-        existing_id = _find_matching_open_ai_group(
-            conn,
-            title=title,
-            group_tenant=group_tenant,
-            group_win_key=group_win_key,
-        )
-        if existing_id:
-            for pk in pks:
-                conn.execute(
-                    "INSERT INTO wazuh.alert_group_members(alert_pk, group_id) VALUES(%s, %s) ON CONFLICT DO NOTHING",
-                    (pk, existing_id),
-                )
-            conn.execute(
-                "UPDATE wazuh.analysis_groups SET updated_at = now() WHERE id = %s",
-                (existing_id,),
-            )
-            group["saved_group_id"] = existing_id
-
-
-@app.get("/api/ai/triage")
-def api_get_ai_triage(tenant: list[str] = Query(None)):
-    """Return the persisted AI triage state, automatically merging any new alerts within the 17:00 WIB window."""
-    norm_tenants = list(normalize_tenants(tenant)) or ["all"]
-    with get_db() as conn:
-        state_key, state = _ai_triage_pick_state(conn, norm_tenants)
-        if not isinstance(state, dict) or not isinstance(state.get("options"), dict):
-            return {"saved": False, "result": None}
-        if not _ai_triage_state_matches(state, norm_tenants):
-            return _ai_triage_read_only(conn, state, norm_tenants)
-        options = state["options"]
-        tenant = options.get("tenant") or ["all"]
-        try:
-            limit = max(1, min(100000, int(options.get("limit") or 40)))
-            min_rule_level = max(0, min(16, int(options.get("min_rule_level") if options.get("min_rule_level") is not None else 7)))
-        except (TypeError, ValueError):
-            limit, min_rule_level = 40, 7
-        raw_max = options.get("max_rule_level")
-        max_rule_level = int(raw_max) if raw_max is not None and str(raw_max).strip() != "" else None
-        review_status = str(options.get("review_status") or "unreviewed")
-        group_by = str(options.get("group_by") or "rule_description")
-        if group_by not in {"host_rule", "rule_description", "indicator"}:
-            group_by = "rule_description"
-        saved_filters = _safe_saved_filters(options.get("filters"))
-        batch_size = _ai_triage_batch_size(options.get("batch_size"))
-        scope_sig = _ai_triage_scope_signature(
-            options.get("tenant") or ["all"], review_status, min_rule_level, max_rule_level, group_by,
-            filters=saved_filters,
-        )
-        processed_ids, progress_state = _ai_triage_progress(state, scope_sig)
-
-        excl_doc = _exclusion_document(conn)
-        saved_ids = [int(aid) for aid in (state.get("alert_ids") or []) if str(aid).isdigit()]
-        existing_rows: list[dict[str, Any]] = []
-        if saved_ids:
-            t_clause, t_params = tenant_clause("a", tenant)
-            id_where = f"WHERE a.id = ANY(%s){f' AND {t_clause}' if t_clause else ''}"
-            id_params: list[Any] = [saved_ids, *t_params]
-            filter_sql, filter_params = build_filter_sql(saved_filters)
-            if filter_sql:
-                id_where += f" AND {filter_sql}"
-                id_params.extend(filter_params)
-            id_where, id_params = with_exclusions(id_where, id_params, excl_doc)
-            existing_rows = conn.execute(
-                f"""SELECT a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip,
-                           a.rule_id, a.rule_level, a.description, a.rule_groups, a.source_ip,
-                           a.mitre_ids, a.cve, a.hit_count, a.log_signature, a.parsed_details,
-                           a.data, COALESCE(a.raw->>'full_log', '') AS full_log
-                    FROM wazuh.alerts a {id_where}
-                    ORDER BY a.rule_level DESC NULLS LAST, a.timestamp DESC NULLS LAST, a.id DESC""",
-                id_params,
-            ).fetchall()
-
-        base_where, base_params = _build_ai_triage_where(
-            tenant, review_status, min_rule_level, max_rule_level,
-            filters=saved_filters,
-        )
-        base_where, base_params = with_exclusions(base_where, base_params, excl_doc)
-        total = int(progress_state.get("total") or 0) if progress_state else 0
-        if total <= 0:
-            total = _ai_triage_candidate_count(conn, base_where, base_params)
-        chunk = max(1, min(limit, batch_size))
-        candidate_where, candidate_params = _ai_triage_exclude_ids(
-            base_where, base_params, sorted(set(processed_ids) | set(saved_ids)),
-        )
-        candidate_rows = conn.execute(
-            f"""SELECT a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip,
-                       a.rule_id, a.rule_level, a.description, a.rule_groups, a.source_ip,
-                       a.mitre_ids, a.cve, a.hit_count, a.log_signature, a.parsed_details,
-                       a.data, COALESCE(a.raw->>'full_log', '') AS full_log
-                FROM wazuh.alerts a {candidate_where}
-                ORDER BY a.rule_level DESC NULLS LAST, a.timestamp DESC NULLS LAST, a.id DESC
-                LIMIT %s""",
-            [*candidate_params, chunk],
-        ).fetchall()
-
-        existing_map = {str(r["id"]): {**r, "id": str(r["id"])} for r in existing_rows}
-        new_alerts: list[dict[str, Any]] = []
-        for r in candidate_rows:
-            aid = str(r["id"])
-            record = {**r, "id": aid}
-            if aid not in existing_map:
-                existing_map[aid] = record
-                new_alerts.append(record)
-
-        all_alerts = list(existing_map.values())
-        stored_settings = load_settings(conn)
-        ai = stored_settings.get("ai", {})
-        saved_groups = state.get("groups") if isinstance(state.get("groups"), list) else []
-        mode = str(state.get("mode") or "local_rules")
-        warning = state.get("warning")
-
-        if new_alerts:
-            inc_groups, inc_mode, inc_warn = triage_with_fallback(
-                new_alerts,
-                enabled=bool(ai.get("enabled")),
-                model=str(ai.get("model") or ""),
-                base_url=str(ai.get("base_url") or "http://127.0.0.1:11434"),
-                timeout=float(ai.get("timeout_seconds") or 90),
-                group_by=group_by,
-            )
-            groups = merge_triage_groups(saved_groups, inc_groups, existing_map)
-            mode = inc_mode
-            warning = inc_warn or warning
-        else:
-            groups = merge_triage_groups(saved_groups, [], existing_map)
-
-        _sync_triage_groups_with_saved_incidents(conn, groups, existing_map)
-        final_ids = list(dict.fromkeys(
-            aid for g in groups for aid in (g.get("alert_ids") or []) if aid in existing_map
-        ))
-        final_ids_set = set(final_ids)
-        final_alerts = [a for a in all_alerts if a["id"] in final_ids_set] or all_alerts
-        processed_new = sorted({
-            *processed_ids,
-            *saved_ids,
-            *(int(aid) for aid in final_ids if str(aid).isdigit()),
-        })
-        total = max(total, len(processed_new))
-        remaining = max(0, total - len(processed_new))
-        done = len(new_alerts) < chunk or remaining <= 0
-        progress_payload = {
-            "processed": len(processed_new),
-            "total": total,
-            "remaining": remaining,
-            "done": done,
-            "batch_size": chunk,
-        }
-
-        updated_state = {
-            "saved_at": datetime.now(timezone.utc).isoformat(),
-            "window_key": current_wib_window_key(),
-            "options": {
-                "tenant": list(normalize_tenants(tenant)) or ["all"],
-                "limit": limit,
-                "batch_size": batch_size,
-                "min_rule_level": min_rule_level,
-                "max_rule_level": max_rule_level,
-                "review_status": review_status,
-                "group_by": group_by,
-                "filters": saved_filters,
-            },
-            "mode": mode,
-            "warning": warning,
-            "model": ai.get("model"),
-            "alert_ids": list(dict.fromkeys(a["id"] for a in final_alerts)),
-            "groups": groups,
-            "progress": {
-                "scope": scope_sig,
-                "processed_ids": processed_new,
-                "total": total,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            },
-        }
-        save_document(conn, get_triage_state_key(norm_tenants), updated_state)
-        _remember_triage_state(conn, get_triage_state_key(norm_tenants), updated_state)
-
-    return {
-        "saved": True,
-        "options": updated_state["options"],
-        "progress": progress_payload,
-        "result": {
-            "mode": mode,
-            "warning": warning,
-            "model": ai.get("model"),
-            "alert_count": len(final_alerts),
-            "min_rule_level": min_rule_level,
-            "max_rule_level": max_rule_level,
-            "group_by": group_by,
-            "filters": saved_filters,
-            "saved_at": updated_state["saved_at"],
-            "window_key": updated_state["window_key"],
-            "progress": progress_payload,
-            "alerts": safe_alerts(final_alerts, limit=max(limit, len(final_alerts))),
-            "groups": groups,
-        },
-    }
-
-
-@app.post("/api/ai/triage")
-def api_ai_triage(payload: dict[str, Any]):
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Payload AI triage tidak valid.")
-    raw_limit = payload.get("limit")
-    raw_min_level = payload.get("min_rule_level")
-    try:
-        limit = int(40 if raw_limit is None or str(raw_limit).strip() == "" else raw_limit)
-        min_rule_level = int(7 if raw_min_level is None or str(raw_min_level).strip() == "" else raw_min_level)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="limit dan min_rule_level harus berupa angka.") from None
-    if not 1 <= limit <= 100000:
-        raise HTTPException(status_code=400, detail="limit harus antara 1 dan 100000.")
-    if not 0 <= min_rule_level <= 16:
-        raise HTTPException(status_code=400, detail="min_rule_level harus antara 0 dan 16.")
-
-    raw_max_level = payload.get("max_rule_level")
-    max_rule_level: int | None = None
-    if raw_max_level is not None and str(raw_max_level).strip() != "":
-        try:
-            max_rule_level = int(raw_max_level)
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="max_rule_level harus berupa angka.") from None
-        if not 0 <= max_rule_level <= 16 or max_rule_level < min_rule_level:
-            raise HTTPException(status_code=400, detail="max_rule_level tidak valid.")
-
-    group_by = str(payload.get("group_by") or "host_rule").strip()
-    if group_by not in {"host_rule", "rule_description", "indicator"}:
-        raise HTTPException(status_code=400, detail="group_by harus berupa 'host_rule', 'rule_description', atau 'indicator'.")
-
-    tenant = payload.get("tenant") or ["all"]
-    review_status = str(payload.get("review_status") or "unreviewed")
-    norm_tenants = list(normalize_tenants(tenant)) or ["all"]
-    parsed_filters = parse_filters(payload.get("filters"))
-
-    raw_batch = payload.get("batch_size")
-    batch_size: int | None = None
-    if raw_batch is not None and str(raw_batch).strip() != "":
-        try:
-            batch_size = int(raw_batch)
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="batch_size harus berupa angka.") from None
-        if not 1 <= batch_size <= AI_TRIAGE_MAX_BATCH:
-            raise HTTPException(
-                status_code=400,
-                detail=f"batch_size harus antara 1 dan {AI_TRIAGE_MAX_BATCH}.",
-            )
-    resume = bool(payload.get("resume"))
-
-    scope_sig = _ai_triage_scope_signature(
-        norm_tenants, review_status, min_rule_level, max_rule_level, group_by,
-        filters=parsed_filters,
-    )
-    chunk = limit if batch_size is None else min(batch_size, limit)
-    with get_db() as conn:
-        state_key = get_triage_state_key(norm_tenants)
-        prev_state = load_document(conn, state_key, None)
-        if prev_state is None and state_key != AI_TRIAGE_STATE_KEY:
-            prev_state = load_document(conn, AI_TRIAGE_STATE_KEY, None)
-
-        same_scope = False
-        prev_groups: list[dict[str, Any]] = []
-        processed_ids: list[int] = []
-        progress_state: dict[str, Any] | None = None
-        if isinstance(prev_state, dict) and isinstance(prev_state.get("options"), dict):
-            prev_opts = prev_state["options"]
-            same_scope = (
-                sorted(str(t) for t in (prev_opts.get("tenant") or ["all"])) == sorted(norm_tenants)
-                and prev_opts.get("min_rule_level") == min_rule_level
-                and prev_opts.get("max_rule_level") == max_rule_level
-                and str(prev_opts.get("review_status") or "unreviewed") == review_status
-                and str(prev_opts.get("group_by") or "host_rule") == group_by
-                and _safe_saved_filters(prev_opts.get("filters")) == parsed_filters
-            )
-            if same_scope:
-                prev_groups = prev_state.get("groups") if isinstance(prev_state.get("groups"), list) else []
-                if resume:
-                    processed_ids, progress_state = _ai_triage_progress(prev_state, scope_sig)
-
-        base_where, base_params = _build_ai_triage_where(
-            tenant, review_status, min_rule_level, max_rule_level,
-            filters=parsed_filters,
-        )
-        base_where, base_params = with_exclusions(base_where, base_params, _exclusion_document(conn))
-        total = int(progress_state.get("total") or 0) if progress_state else 0
-        if total <= 0:
-            total = _ai_triage_candidate_count(conn, base_where, base_params)
-
-        chunk_where, chunk_params = _ai_triage_exclude_ids(base_where, base_params, processed_ids)
-        rows = conn.execute(
-            f"""SELECT a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip,
-                       a.rule_id, a.rule_level, a.description, a.rule_groups, a.source_ip,
-                       a.mitre_ids, a.cve, a.hit_count, a.log_signature, a.parsed_details,
-                       a.data, COALESCE(a.raw->>'full_log', '') AS full_log
-                FROM wazuh.alerts a {chunk_where}
-                ORDER BY a.rule_level DESC NULLS LAST, a.timestamp DESC NULLS LAST, a.id DESC
-                LIMIT %s""",
-            [*chunk_params, chunk],
-        ).fetchall()
-        stored = load_settings(conn)
-
-        rows_map = {str(row["id"]): {**row, "id": str(row["id"])} for row in rows}
-        new_alerts = list(rows_map.values())
-        alerts_map = dict(rows_map)
-
-        if same_scope:
-            needed: set[int] = {
-                int(aid) for aid in (prev_state.get("alert_ids") or [])
-                if str(aid).isdigit()
-            }
-            for group in prev_groups:
-                needed.update(
-                    int(aid) for aid in (group.get("alert_ids") or []) if str(aid).isdigit()
-                )
-            missing_pks = sorted(needed - {int(aid) for aid in alerts_map})
-            if missing_pks:
-                extra_rows = conn.execute(
-                    f"""SELECT a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip,
-                               a.rule_id, a.rule_level, a.description, a.rule_groups, a.source_ip,
-                               a.mitre_ids, a.cve, a.hit_count, a.log_signature, a.parsed_details,
-                               a.data, COALESCE(a.raw->>'full_log', '') AS full_log
-                        FROM wazuh.alerts a {base_where} AND a.id = ANY(%s)""",
-                    [*base_params, missing_pks],
-                ).fetchall()
-                for r in extra_rows:
-                    alerts_map[str(r["id"])] = {**r, "id": str(r["id"])}
-
-        ai = stored.get("ai", {})
-        if new_alerts:
-            fresh_groups, mode, warning = triage_with_fallback(
-                new_alerts,
-                enabled=bool(ai.get("enabled")),
-                model=str(ai.get("model") or ""),
-                base_url=str(ai.get("base_url") or "http://127.0.0.1:11434"),
-                timeout=float(ai.get("timeout_seconds") or 90),
-                group_by=group_by,
-            )
-        else:
-            fresh_groups, mode, warning = [], str(prev_state.get("mode") or "local_rules"), None
-        if same_scope and prev_groups and (not new_alerts or mode == prev_state.get("mode")):
-            groups = merge_triage_groups(prev_groups, fresh_groups, alerts_map)
-            if not new_alerts:
-                mode = str(prev_state.get("mode") or mode)
-                warning = prev_state.get("warning")
-        else:
-            groups = fresh_groups
-
-        _sync_triage_groups_with_saved_incidents(conn, groups, alerts_map)
-
-        if not ai.get("enabled") and not warning:
-            warning = "AI Triage belum diaktifkan di Pengaturan; hasil memakai heuristik lokal."
-
-        final_ids = list(dict.fromkeys(
-            aid for g in groups for aid in (g.get("alert_ids") or []) if aid in alerts_map
-        ))
-        missing_final = [int(aid) for aid in final_ids if aid not in alerts_map]
-        if missing_final:
-            extra_rows = conn.execute(
-                f"""SELECT a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip,
-                           a.rule_id, a.rule_level, a.description, a.rule_groups, a.source_ip,
-                           a.mitre_ids, a.cve, a.hit_count, a.log_signature, a.parsed_details,
-                           a.data, COALESCE(a.raw->>'full_log', '') AS full_log
-                    FROM wazuh.alerts a {base_where} AND a.id = ANY(%s)""",
-                [*base_params, missing_final],
-            ).fetchall()
-            for r in extra_rows:
-                alerts_map[str(r["id"])] = {**r, "id": str(r["id"])}
-        final_alerts = [alerts_map[aid] for aid in final_ids if aid in alerts_map]
-
-        processed_new = sorted({
-            *processed_ids,
-            *(int(aid) for aid in final_ids if str(aid).isdigit()),
-            *(int(a["id"]) for a in new_alerts if str(a["id"]).isdigit()),
-        })
-        total = max(total, len(processed_new))
-        remaining = max(0, total - len(processed_new))
-        done = len(rows) < chunk or remaining <= 0
-        progress_payload = {
-            "processed": len(processed_new),
-            "total": total,
-            "remaining": remaining,
-            "done": done,
-            "batch_size": chunk,
-        }
-
-        saved_state = {
-            "saved_at": datetime.now(timezone.utc).isoformat(),
-            "window_key": current_wib_window_key(),
-            "options": {
-                "tenant": norm_tenants,
-                "limit": limit,
-                "batch_size": batch_size or AI_TRIAGE_DEFAULT_BATCH,
-                "min_rule_level": min_rule_level,
-                "max_rule_level": max_rule_level,
-                "review_status": review_status,
-                "group_by": group_by,
-                "filters": parsed_filters,
-            },
-            "mode": mode,
-            "warning": warning,
-            "model": ai.get("model"),
-            "alert_ids": list(dict.fromkeys(a["id"] for a in final_alerts)),
-            "groups": groups,
-            "progress": {
-                "scope": scope_sig,
-                "processed_ids": processed_new,
-                "total": total,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            },
-        }
-        save_document(conn, state_key, saved_state)
-        _remember_triage_state(conn, state_key, saved_state)
-
-    return {
-        "mode": mode,
-        "warning": warning,
-        "model": ai.get("model"),
-        "alert_count": len(final_alerts),
-        "min_rule_level": min_rule_level,
-        "max_rule_level": max_rule_level,
-        "group_by": group_by,
-        "filters": parsed_filters,
-        "saved_at": saved_state["saved_at"],
-        "window_key": saved_state["window_key"],
-        "progress": progress_payload,
-        "alerts": safe_alerts(final_alerts, limit=max(limit, len(final_alerts))),
-        "groups": groups,
-    }
-
-
-@app.post("/api/ai/triage/remove")
-def api_ai_triage_remove(payload: dict[str, Any]):
-    """Dismiss one or more AI correlation groups from the persisted triage result.
-
-    Removed alerts stay marked as processed so a resume does not recreate the
-    dismissed correlation; a fresh triage run will group them again.
-    """
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Payload hapus korelasi tidak valid.")
-    raw_keys = payload.get("group_keys")
-    if isinstance(raw_keys, str):
-        raw_keys = [raw_keys]
-    clean_keys = {
-        str(key).strip() for key in raw_keys
-        if str(key).strip()
-    } if isinstance(raw_keys, list) else set()
-    raw_titles = payload.get("group_titles")
-    if isinstance(raw_titles, str):
-        raw_titles = [raw_titles]
-    clean_titles = {
-        str(title).strip() for title in raw_titles
-        if str(title).strip()
-    } if isinstance(raw_titles, list) else set()
-    if not clean_keys and not clean_titles:
-        raise HTTPException(status_code=400, detail="group_keys atau group_titles harus berisi minimal satu grup.")
-
-    tenant = payload.get("tenant") or ["all"]
-    norm_tenants = list(normalize_tenants(tenant)) or ["all"]
-    removed = 0
-    with get_db() as conn:
-        state_key, state = _ai_triage_pick_state(conn, norm_tenants)
-        if not isinstance(state, dict) or not isinstance(state.get("groups"), list):
-            raise HTTPException(status_code=404, detail="Belum ada hasil AI Triage yang bisa diubah.")
-        kept: list[dict[str, Any]] = []
-        for group in state["groups"]:
-            if not isinstance(group, dict):
-                continue
-            key = str(group.get("group_key") or "").strip()
-            title = str(group.get("title") or "").strip()
-            if (key and key in clean_keys) or (title and title in clean_titles):
-                removed += 1
-                continue
-            kept.append(group)
-        if not removed:
-            raise HTTPException(status_code=404, detail="Grup korelasi tidak ditemukan pada hasil tersimpan.")
-        final_ids = [aid for group in kept for aid in (group.get("alert_ids") or [])]
-        state["groups"] = kept
-        state["alert_ids"] = list(dict.fromkeys(final_ids))
-        state["saved_at"] = datetime.now(timezone.utc).isoformat()
-        save_document(conn, state_key, state)
-        _remember_triage_state(conn, state_key, state)
-    return {"removed": removed, "group_count": len(kept)}
-
-
-@app.post("/api/ai/triage/alerts/remove")
-def api_ai_triage_remove_alerts(payload: dict[str, Any]):
-    """Remove specific alerts from saved AI correlation groups.
-
-    The alerts stay marked as processed so a resumed batch does not re-add them.
-    """
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Payload hapus alert tidak valid.")
-    raw_ids = payload.get("alert_ids")
-    if not isinstance(raw_ids, list) or not raw_ids:
-        raise HTTPException(status_code=400, detail="alert_ids harus berisi minimal satu alert.")
-    try:
-        alert_ids = positive_ids(raw_ids)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not alert_ids:
-        raise HTTPException(status_code=400, detail="alert_ids harus berisi minimal satu alert.")
-    remove_ids = {str(pk) for pk in alert_ids}
-
-    tenant = payload.get("tenant") or ["all"]
-    norm_tenants = list(normalize_tenants(tenant)) or ["all"]
-    removed = 0
-    with get_db() as conn:
-        state_key, state = _ai_triage_pick_state(conn, norm_tenants)
-        if not isinstance(state, dict) or not isinstance(state.get("groups"), list):
-            raise HTTPException(status_code=404, detail="Belum ada hasil AI Triage yang bisa diubah.")
-        kept: list[dict[str, Any]] = []
-        removed_ids: set[str] = set()
-        for group in state["groups"]:
-            if not isinstance(group, dict):
-                continue
-            ids = [str(aid) for aid in (group.get("alert_ids") or [])]
-            kept_ids = [aid for aid in ids if aid not in remove_ids]
-            removed_ids.update(set(ids) - set(kept_ids))
-            if not kept_ids:
-                continue
-            kept.append({**group, "alert_ids": kept_ids, "alert_count": len(kept_ids)})
-        if not removed_ids:
-            raise HTTPException(status_code=404, detail="Alert tidak ditemukan pada korelasi tersimpan.")
-        removed = len(removed_ids)
-        state["groups"] = kept
-        state["alert_ids"] = list(dict.fromkeys(
-            aid for group in kept for aid in (group.get("alert_ids") or [])
-        ))
-        progress = state.get("progress")
-        if isinstance(progress, dict):
-            processed = {int(aid) for aid in (progress.get("processed_ids") or []) if str(aid).isdigit()}
-            processed.update(int(aid) for aid in remove_ids if str(aid).isdigit())
-            progress["processed_ids"] = sorted(processed)
-        state["saved_at"] = datetime.now(timezone.utc).isoformat()
-        save_document(conn, state_key, state)
-        _remember_triage_state(conn, state_key, state)
-    return {"removed": removed, "group_count": len(kept)}
-
-
-@app.post("/api/ai/triage/save")
-def api_ai_triage_save(payload: dict[str, Any]):
-    """Persist an AI triage result as editable incident groups (source='ai').
-
-    If an open AI incident group already exists for the same tenant, title, and
-    17:00 WIB cutoff window, new member alerts are merged into that existing case
-    group rather than creating a duplicate. Alerts after 17:00 WIB open a new case.
-    """
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Payload penyimpanan triage tidak valid.")
-    groups = payload.get("groups")
-    if not isinstance(groups, list) or not groups:
-        raise HTTPException(status_code=400, detail="Tidak ada grup triage untuk disimpan.")
-    tenant = payload.get("tenant") or ["all"]
-    normalize_tenants(tenant)
-
-    allowed_verdicts = {"tp", "fp", "needs_review"}
-    saved: list[dict[str, Any]] = []
-    with get_db() as conn:
-        for index, group in enumerate(groups):
-            if not isinstance(group, dict):
-                continue
-            verdict = str(group.get("verdict") or "needs_review").strip().lower()
-            if verdict not in allowed_verdicts:
-                verdict = "needs_review"
-            title = str(group.get("title") or f"AI Triage {index + 1}").strip()[:200] or f"AI Triage {index + 1}"
-            category = str(group.get("category") or "AI Triage")[:120]
-            reason = str(group.get("reason") or "")[:400]
-            pks = _validate_membership(conn, group.get("alert_ids") or [], tenant)
-            group_tenant = "Default"
-            group_win_key = str(group.get("window_key") or "").strip()
-            if pks:
-                t_rows = conn.execute(
-                    "SELECT a.id, a.tenant, a.timestamp FROM wazuh.alerts a WHERE a.id = ANY(%s)",
-                    [pks],
-                ).fetchall()
-                distinct_tenants = {str(r["tenant"] or "Default") for r in t_rows}
-                if len(distinct_tenants) > 1:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Satu grup kasus tidak boleh menggabungkan 2 tenant atau lebih.",
-                    )
-                if distinct_tenants:
-                    group_tenant = next(iter(distinct_tenants))
-                alert_windows = {wib_window_key(r.get("timestamp")) for r in t_rows if wib_window_key(r.get("timestamp"))}
-                if len(alert_windows) > 1:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Satu grup kasus tidak boleh menggabungkan alert melewati batas jam 17.00 WIB.",
-                    )
-                if not group_win_key and alert_windows:
-                    group_win_key = next(iter(alert_windows))
-
-            severity = {"tp": "high", "fp": "low", "needs_review": "medium"}.get(verdict, "medium")
-            existing_id = _find_matching_open_ai_group(
-                conn,
-                title=title,
-                group_tenant=group_tenant,
-                group_win_key=group_win_key,
-            )
-            if existing_id:
-                conn.execute(
-                    """UPDATE wazuh.analysis_groups
-                       SET category = %s, analysis = %s, severity = %s, verdict = %s, updated_at = now()
-                       WHERE id = %s""",
-                    (category, reason, severity, verdict, existing_id),
-                )
-                for pk in pks:
-                    conn.execute(
-                        "INSERT INTO wazuh.alert_group_members(alert_pk, group_id) VALUES(%s, %s) ON CONFLICT DO NOTHING",
-                        (pk, existing_id),
-                    )
-                count_row = conn.execute(
-                    "SELECT count(*) AS n FROM wazuh.alert_group_members WHERE group_id = %s",
-                    (existing_id,),
-                ).fetchone()
-                total_members = int(count_row["n"]) if count_row else len(pks)
-                saved.append({
-                    "id": str(existing_id),
-                    "title": title,
-                    "verdict": verdict,
-                    "alert_count": total_members,
-                    "merged": True,
-                    "window_key": group_win_key,
-                })
-            else:
-                group_id = uuid.uuid4()
-                conn.execute(
-                    """INSERT INTO wazuh.analysis_groups(
-                        id, title, category, analysis, conclusion, recommendation, status, severity, source, verdict
-                    ) VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (group_id, title, category, reason, "", "", "open", severity, "ai", verdict),
-                )
-                for pk in pks:
-                    conn.execute(
-                        "INSERT INTO wazuh.alert_group_members(alert_pk, group_id) VALUES(%s, %s) ON CONFLICT DO NOTHING",
-                        (pk, group_id),
-                    )
-                saved.append({
-                    "id": str(group_id),
-                    "title": title,
-                    "verdict": verdict,
-                    "alert_count": len(pks),
-                    "merged": False,
-                    "window_key": group_win_key,
-                })
-    if not saved:
-        raise HTTPException(status_code=400, detail="Tidak ada grup valid untuk disimpan.")
-    return {"saved": saved, "count": len(saved)}
 
 
 # A bounded, complete export is returned, or an explicit 413; never a partial file.
@@ -3863,7 +3010,10 @@ def export_csv(request: Request, scope: dict[str, Any] = Depends(export_scope)):
 
     writer = csv.DictWriter(output, fieldnames=list(EXPORT_KEYS), extrasaction="ignore")
     writer.writeheader()
-    writer.writerows(export_rows(alerts))
+    writer.writerows(
+        {k: safe_spreadsheet_cell(v) for k, v in row.items()}
+        for row in export_rows(alerts)
+    )
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv; charset=utf-8",
@@ -3899,6 +3049,16 @@ def api_put_settings(payload: dict[str, Any]):
 def _persist_exclusion_rules(conn, current: dict[str, Any], rules: list[dict[str, Any]]) -> dict[str, Any]:
     """Validate and persist a replacement rule list, preserving the rest of settings."""
     updated = validate_settings({"exclusions": {"rules": rules}}, current)
+    if callable(getattr(conn, "transaction", None)):
+        for rule in updated.get("exclusions", {}).get("rules") or []:
+            if rule.get("enabled") and rule.get("match") == "regex":
+                try:
+                    with _savepoint(conn):
+                        conn.execute("SELECT '' ~ %s", (rule["pattern"],))
+                except Exception:
+                    raise ValueError(
+                        f"Regex pengecualian '{rule['pattern']}' tidak kompatibel dengan PostgreSQL."
+                    ) from None
     save_settings(conn, updated)
     return updated
 
@@ -4002,11 +3162,18 @@ def api_test_wazuh(payload: dict[str, Any]):
     with get_db() as conn:
         stored = load_settings(conn)
     wazuh = stored.get("wazuh", {})
+    saved_url = str(wazuh.get("indexer_url", "") or "").strip().rstrip("/")
     url = str(payload.get("indexer_url", wazuh.get("indexer_url", "")) or "").strip()
     username = str(payload.get("username", wazuh.get("username", "")) or "").strip()
     password = payload.get("password")
     if password is None or password == "":
-        password = wazuh_password(stored)
+        saved_pw = wazuh_password(stored)
+        if saved_pw and url.rstrip("/") != saved_url:
+            raise HTTPException(
+                status_code=400,
+                detail="Masukkan password Wazuh Indexer saat menguji URL baru.",
+            )
+        password = saved_pw
     pattern = str(payload.get("index_pattern", wazuh.get("index_pattern", "wazuh-alerts-*")) or "").strip()
     verify_tls = payload.get("verify_tls", wazuh.get("verify_tls", True))
     if not isinstance(verify_tls, bool):
@@ -4235,7 +3402,10 @@ def api_database_purge_raw(payload: dict[str, Any]):
         raise HTTPException(status_code=400, detail="Retensi log mentah (retention_days) harus antara 30 dan 90 hari.")
 
     tenant = str(payload.get("tenant") or "all").strip()
-    dry_run = bool(payload.get("dry_run", True))
+    raw_dry_run = payload.get("dry_run", True)
+    if not isinstance(raw_dry_run, bool):
+        raise HTTPException(status_code=400, detail="Parameter dry_run harus berupa boolean (true/false).")
+    dry_run = raw_dry_run
     preview_token = payload.get("preview_token")
     expected_profile = payload.get("expected_profile") or payload.get("profile")
 
@@ -4305,7 +3475,7 @@ def api_get_monitoring(
                 select_params: list[Any] = []
 
                 def add_metric(expr: str, alias: str, base: tuple[Any, ...] = (), scoped: bool = True) -> None:
-                    scoped_expr = f"{expr} AND {reviewer_cond}" if (effective_reviewer and scoped) else expr
+                    scoped_expr = f"({expr}) AND {reviewer_cond}" if (effective_reviewer and scoped) else expr
                     select_parts.append(f"COUNT(*) FILTER (WHERE {scoped_expr}) AS {alias}")
                     select_params.extend(base)
                     if effective_reviewer and scoped:
@@ -4567,7 +3737,10 @@ def api_create_report_audit_log(payload: dict[str, Any], request: Request):
     title = str(payload.get("title") or "Laporan Insiden SOC").strip()[:240]
     fmt = str(payload.get("format") or "HTML").strip()[:60]
     tenant_val = payload.get("tenant") or "all"
-    count = int(payload.get("alert_count") or 0)
+    try:
+        count = max(0, int(payload.get("alert_count") or 0))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="alert_count harus berupa angka bulat.") from None
     status = str(payload.get("status") or "published").strip()[:60]
     _record_report_audit_log(request, title=title, format_name=fmt, tenant=tenant_val, alert_count=count, status=status)
     return {"status": "ok"}
@@ -4607,7 +3780,8 @@ def _require_admin_user(request: Request, conn) -> dict[str, Any]:
 @app.get("/api/auth/me")
 def api_auth_me(request: Request):
     with get_db() as conn:
-        list_users(conn)  # Ensure initial admin seed exists
+        if getattr(conn, "_arbiter_profile_mode", "read_write") != "read_only":
+            list_users(conn)  # Ensure initial admin seed exists on writable DB
     user = _extract_request_user(request)
     if not user:
         return {"authenticated": False, "user": None}
@@ -4652,32 +3826,94 @@ def api_reviewers(request: Request):
     return {"reviewers": reviewers}
 
 
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_ATTEMPTS: dict[tuple[str, str], list[float]] = {}
+_LOGIN_WINDOW_SECONDS = 300.0
+_LOGIN_MAX_FAILURES = 15
+
+
+def _login_rate_key(request: Request, username: str) -> tuple[str, str]:
+    client_ip = (request.client.host if request.client else "") or "local"
+    return client_ip, username.lower()
+
+
+def _check_login_rate_limit(key: tuple[str, str]) -> None:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _LOGIN_LOCK:
+        recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, ()) if ts > cutoff]
+        if recent:
+            _LOGIN_ATTEMPTS[key] = recent
+        else:
+            _LOGIN_ATTEMPTS.pop(key, None)
+        if len(recent) >= _LOGIN_MAX_FAILURES:
+            raise HTTPException(
+                status_code=429,
+                detail="Terlalu banyak percobaan login gagal. Coba lagi beberapa menit lagi.",
+            )
+
+
+def _record_login_failure(key: tuple[str, str]) -> None:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _LOGIN_LOCK:
+        if len(_LOGIN_ATTEMPTS) > 2000:
+            _LOGIN_ATTEMPTS.clear()
+        recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, ()) if ts > cutoff]
+        recent.append(now)
+        _LOGIN_ATTEMPTS[key] = recent[-_LOGIN_MAX_FAILURES:]
+
+
+def _clear_login_failures(key: tuple[str, str]) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.pop(key, None)
+
+
 @app.post("/api/auth/login")
-def api_auth_login(payload: dict[str, Any], response: Response):
+def api_auth_login(payload: dict[str, Any], request: Request, response: Response):
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Payload login tidak valid.")
     username = str(payload.get("username") or "").strip()
     password = str(payload.get("password") or "")
     if not username or not password:
         raise HTTPException(status_code=400, detail="Username dan password wajib diisi.")
+    rate_key = _login_rate_key(request, username)
+    _check_login_rate_limit(rate_key)
     with get_db() as conn:
         user = authenticate_user(conn, username, password)
-    if not user:
-        raise HTTPException(status_code=401, detail="Username atau password salah.")
-    token = create_session_token(user)
+        if not user:
+            _record_login_failure(rate_key)
+            raise HTTPException(status_code=401, detail="Username atau password salah.")
+        found = get_user_with_version(conn, user["username"])
+        token_ver = found[1] if found else 1
+    _clear_login_failures(rate_key)
+    token = create_session_token(user, token_version=token_ver)
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
-        samesite="lax",
+        secure=is_https,
+        samesite="strict",
         path="/",
     )
     return {"ok": True, "user": user, "token": token}
 
 
 @app.post("/api/auth/logout")
-def api_auth_logout(response: Response):
+def api_auth_logout(request: Request, response: Response):
+    user = _extract_request_user(request)
+    if user and user.get("username"):
+        try:
+            with get_db() as conn:
+                if getattr(conn, "_arbiter_profile_mode", "read_write") != "read_only":
+                    revoke_user_sessions(conn, str(user["username"]))
+        except Exception:
+            pass
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return {"ok": True}
 
@@ -5414,7 +4650,10 @@ def flag_export_csv(request: Request, scope: dict[str, Any] = Depends(flag_expor
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=[key for key, _label in FLAG_EXPORT_COLUMNS], extrasaction="ignore")
     writer.writeheader()
-    writer.writerows(export_rows(alerts))
+    writer.writerows(
+        {k: safe_spreadsheet_cell(v) for k, v in row.items()}
+        for row in export_rows(alerts)
+    )
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv; charset=utf-8",
@@ -5446,7 +4685,7 @@ def api_flags_rule_status(
             if not pks:
                 raise HTTPException(status_code=400, detail="Pilih minimal satu alert untuk diperbarui.")
             rows = conn.execute(
-                "SELECT id, flag_color FROM wazuh.alerts WHERE id = ANY(%s)",
+                "SELECT id, flag_color, rule_status, rule_updated_by FROM wazuh.alerts WHERE id = ANY(%s)",
                 (pks,),
             ).fetchall()
         else:
@@ -5474,13 +4713,25 @@ def api_flags_rule_status(
                 reviewed_to=str(payload.get("reviewed_to") or ""),
             )
             rows = conn.execute(
-                f"SELECT a.id, a.flag_color FROM wazuh.alerts a {where_sql}",
+                f"SELECT a.id, a.flag_color, a.rule_status, a.rule_updated_by FROM wazuh.alerts a {where_sql}",
                 params,
             ).fetchall()
             pks = [int(r["id"]) for r in rows]
 
         if not pks:
             raise HTTPException(status_code=404, detail="Tidak ada alert yang cocok pada scope ini.")
+        if r_status == "pending" and analyst_user:
+            other_done = [
+                r for r in rows
+                if str(r.get("rule_status") or "").lower() == "done"
+                and str(r.get("rule_updated_by") or "").strip()
+                and str(r.get("rule_updated_by") or "").strip().lower() != analyst_user.lower()
+            ]
+            if other_done:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Analis tidak dapat mereset status custom rule yang diselesaikan oleh pengguna lain.",
+                )
         if any((not r.get("flag_color")) or r.get("flag_color") == "red" for r in rows):
             raise HTTPException(
                 status_code=400,

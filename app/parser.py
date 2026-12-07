@@ -62,7 +62,7 @@ KV_RE = re.compile(
 )
 
 IPV4_RE = re.compile(r'(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])')
-IPV6_RE = re.compile(r'(?<![\w:])(?:[0-9a-fA-F]{1,4}:){2,}[0-9a-fA-F:.]*(?![\w:])')
+IPV6_RE = re.compile(r'(?<![\w:])(?=[0-9a-fA-F:.]{2,45}(?![\w:]))[0-9a-fA-F:.]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*(?![\w:])')
 
 TIMESTAMP_FORMATS = (
     "%d/%b/%Y:%H:%M:%S %z",
@@ -90,13 +90,17 @@ def as_dict(value: Any) -> dict:
 
 
 def valid_ip(value: Any) -> str:
-    text = str(value or "").strip().strip("[]()<>,;\"'")
+    text = str(value or "").strip().strip("()<>,;\"'")
     if not text:
         return ""
     if text.startswith("[") and "]" in text:
         text = text[1 : text.index("]")]
-    elif text.count(":") == 1 and re.search(r":\d{1,5}$", text):
-        text = text.rsplit(":", 1)[0]
+    else:
+        text = text.strip("[]")
+        if text.count(":") == 1 and re.search(r":\d{1,5}$", text):
+            text = text.rsplit(":", 1)[0]
+    if not text:
+        return ""
     try:
         return str(ipaddress.ip_address(text))
     except ValueError:
@@ -127,10 +131,18 @@ def first_ip_in(text: str) -> str:
     return ""
 
 
+def _replace_year_safe(dt: datetime, year: int) -> datetime:
+    try:
+        return dt.replace(year=year)
+    except ValueError:
+        return dt.replace(year=year, day=28)
+
+
 def parse_to_datetime(value: Any, reference: Any = None) -> datetime | None:
     """Parses a timestamp string or epoch into timezone-aware datetime."""
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
+    yearless = False
     if isinstance(value, datetime):
         dt = value
     elif isinstance(value, (int, float)):
@@ -150,7 +162,11 @@ def parse_to_datetime(value: Any, reference: Any = None) -> datetime | None:
         except ValueError:
             for fmt in TIMESTAMP_FORMATS:
                 try:
-                    dt = datetime.strptime(text, fmt)
+                    if fmt == "%b %d %H:%M:%S":
+                        dt = datetime.strptime(f"2000 {text}", "%Y %b %d %H:%M:%S")
+                        yearless = True
+                    else:
+                        dt = datetime.strptime(text, fmt)
                     break
                 except ValueError:
                     continue
@@ -159,15 +175,15 @@ def parse_to_datetime(value: Any, reference: Any = None) -> datetime | None:
 
     ref_dt = parse_to_datetime(reference) if reference is not None and reference is not value else None
     if dt.tzinfo is None:
-        if dt.year == 1900:
+        if yearless or dt.year == 1900:
             ref_year = (ref_dt or datetime.now(WIB)).year
-            dt = dt.replace(year=ref_year)
+            dt = _replace_year_safe(dt, ref_year)
             if ref_dt is not None:
                 ref_naive = ref_dt.replace(tzinfo=None)
                 if dt - ref_naive > timedelta(days=30):
-                    dt = dt.replace(year=ref_year - 1)
+                    dt = _replace_year_safe(dt, ref_year - 1)
                 elif ref_naive - dt > timedelta(days=330):
-                    dt = dt.replace(year=ref_year + 1)
+                    dt = _replace_year_safe(dt, ref_year + 1)
         dt = dt.replace(tzinfo=WIB)
     return dt
 
@@ -293,7 +309,7 @@ def parse_log_line(line: Any, reference_ts: Any = None) -> dict[str, Any]:
         if http_match:
             uri = http_match.group("uri") or "/"
             qidx = uri.find("?")
-            status_match = re.search(r'"\s+(\d{3})\s+(\S+)', rest[http_match.end():])
+            status_match = re.search(r'^\s+(\d{3})\s+(\S+)', rest[http_match.end():])
             parsed.update({
                 "format": "syslog_http",
                 "log_type": "http",
@@ -393,7 +409,7 @@ def parse_log_line(line: Any, reference_ts: Any = None) -> dict[str, Any]:
             status_val = http_match.group("status")
             bytes_val = http_match.group("bytes") or ""
         else:
-            status_match = re.search(r'"\s+(\d{3})\s+(\S+)', text[http_match.end():])
+            status_match = re.search(r'^\s+(\d{3})\s+(\S+)', text[http_match.end():])
             if status_match:
                 status_val = status_match.group(1)
                 bytes_val = status_match.group(2)
@@ -496,9 +512,10 @@ def extract_alerts(document: Any) -> list[dict[str, Any]]:
         for row in hits:
             if isinstance(row, dict):
                 src = row.get("_source", row)
-                if "_id" in row and isinstance(src, dict) and "wazuh_id" not in src:
-                    src["wazuh_id"] = str(row["_id"])
-                out.append(src)
+                if isinstance(src, dict):
+                    if "_id" in row and "wazuh_id" not in src:
+                        src["wazuh_id"] = str(row["_id"])
+                    out.append(src)
         return out
     if "_source" in document and isinstance(document["_source"], dict):
         src = document["_source"]

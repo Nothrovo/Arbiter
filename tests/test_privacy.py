@@ -28,6 +28,30 @@ class PrivacyTests(unittest.TestCase):
         self.assertNotIn("analyst@domain.com", res)
         self.assertIn("<REDACTED_EMAIL>", res)
 
+    def test_redacts_bearer_json_uri_credentials_and_ipv6_without_redos(self):
+        import time
+
+        sample = (
+            'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig '
+            'Authorization: Basic dXNlcjpwYXNz '
+            '{"password": "JsonSecret!", "api_key": "sk-live-999"} '
+            'password="QuotedSecret" '
+            'db=postgresql://arbiter:DbPass123@10.0.0.5:5432/arbiter '
+            'src=::1 gw=fe80::1 ext=2001:4860:4860::8888 at 12:34:56'
+        )
+        res = sanitize_text(sample)
+        for secret in ("eyJhbGciOiJIUzI1NiJ9.payload.sig", "dXNlcjpwYXNz", "JsonSecret!", "sk-live-999", "QuotedSecret", "DbPass123"):
+            self.assertNotIn(secret, res)
+        self.assertIn("Authorization=<REDACTED_SECRET>", res)
+        self.assertIn("<LOCALHOST>", res)
+        self.assertIn("<INTERNAL_IP>", res)
+        self.assertIn("<EXTERNAL_IP>", res)
+        self.assertIn("12:34:56", res)
+
+        t0 = time.monotonic()
+        sanitize_text("a." * 15000)
+        self.assertLess(time.monotonic() - t0, 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

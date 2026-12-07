@@ -20,9 +20,7 @@
 
 When investigating high-volume attacks (credential stuffing, SSH brute-force, web vulnerability probing), raw Wazuh Elasticsearch JSON exports often flood analysts with tens of thousands of repetitive log lines. Arbiter normalizes multi-format logs, **reads nested Wazuh structures**, **classifies each event with auditable local rules**, **links Active Response events back to their origin alert**, deduplicates recurring attacks using stable hashing, enriches source IPs with local Threat Intelligence, and produces **Google Docs**, **Word (.docx)**, and **Excel (.xlsx)** deliverables in one click.
 
-Arsitektur dibagi menjadi dua dokumen yang saling melengkapi, bukan duplikat: [`docs/ARSITEKTUR.md`](docs/ARSITEKTUR.md) memuat arsitektur sistem berbahasa Indonesia (C4, frontend, tools, deployment), sedangkan [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) memuat kontrak pipeline berbahasa Inggris (data contracts, classification policy, correlation, failure modes).
-
-Dokumentasi lengkap berbahasa Indonesia (ringkasan, workflow, flowchart, keamanan, komponen, dan instalasi) tersedia di [`docs/DOKUMENTASI.md`](docs/DOKUMENTASI.md).
+Arsitektur dan panduan lengkap tersedia di [`docs/ARSITEKTUR.md`](docs/ARSITEKTUR.md) (arsitektur sistem C4, frontend, tools, deployment) dan [`docs/DOKUMENTASI.md`](docs/DOKUMENTASI.md) (ringkasan, workflow, flowchart, keamanan, komponen, dan instalasi).
 
 ---
 
@@ -63,7 +61,6 @@ Arbiter uses a **Quiet Evidence Desk** design with focused destinations instead 
 | **Triage** | `#/triage` | Alert queue with sidebar inspector, scoped `alert_ids` filtering, and inline log viewer. Default home. |
 | **Flag** | `#/flags` | Flag & rule-tuning tracker with follow-up status |
 | **Insiden** | `#/incidents/:id` | Case editor: evidence grouping, analysis, conclusions, recommendations |
-| **AI Triage** | `#/ai-triage` | Local AI (Ollama) & deterministic heuristic TP/FP triage, tenant/severity/grouping controls, persistent state, and daily 17:00 WIB case windowing |
 | **Statistik** | `#/stats` | Multi-dimensional pivot charts, Benign/Malicious Spotter, and secondary drill-down |
 | **User Review** | `#/monitoring` | Reviewer workload, backlog, and per-analyst contribution |
 | **Audit Laporan** | `#/audit` | Report audit log: title/case, author, time, and export status |
@@ -74,35 +71,17 @@ Arbiter uses a **Quiet Evidence Desk** design with focused destinations instead 
 | **Rumus Query** | `#/wazuh-queries` | Saved Wazuh query notes and reference library |
 | **Kamus Kode** | `#/error-codes` | Wazuh error-code reference |
 | **Database** | `#/database` | Local / Remote PostgreSQL profile switching and safe preview-gated purge maintenance |
-| **Pengaturan** | `#/settings` | Wazuh Indexer connection, local AI (Ollama) model config, realtime monitor, sidebar preference |
+| **Pengaturan** | `#/settings` | Wazuh Indexer connection, exclusions, IP intel, realtime monitor, sidebar preference |
 
-### 6. Local AI Triage & Persistent Daily Case Grouping (`#/ai-triage`)
-- **Dual-Engine Classification**: Uses a local loopback Ollama model (`http://127.0.0.1:11434`) when enabled, or automatically falls back to deterministic local rules (`local_rules` / `local_rules_fallback`) with explicit mode badges.
-- **Granular Severity & Scope Controls**:
-  - **Tenant Filter**: Scope AI Triage to a specific tenant or across all tenants (`Semua tenant`).
-  - **Exact Severity Bands**: `Low (rule.level 0–6)`, `Medium (rule.level 7–11)`, `High (rule.level 12–14)`, and `Critical (rule.level 15+)`.
-  - **Custom Alert Limit**: User-defined maximum alerts (`1`–`5000`).
-- **Flexible Grouping with Strict Tenant Isolation**:
-  - **Deskripsi Rule (`rule_description`)**: Groups alerts sharing the same rule description within a single tenant (even across multiple agents/hosts in that tenant).
-  - **Host / Agent + Rule (`host_rule`)**: Groups alerts by target agent + rule ID within a single tenant.
-  - **Single-Tenant Guardrail**: A single triage or incident case group is strictly forbidden from combining 2 or more tenants.
-- **Persistent Results & 17:00 WIB (`UTC+7`) Daily Window Cutoff**:
-  - Triage results are automatically saved in `wazuh.app_settings` (`GET /api/ai/triage`) and restored when reopening `#/ai-triage`.
-  - Newly ingested alerts matching an existing group are automatically merged into that group (and its linked open AI incident case) if they occur before the daily **17:00 WIB** cutoff; alerts after **17:00 WIB** roll over into a new daily window group.
-- **Exploit Payload & Scanner True-Positive Lock (`lock_tp`)**:
-  - Deep inspection of URL-decoded paths, queries, User-Agents, and raw logs detects Path Traversal / LFI (`.%2e`, `%2e%2e`, `../`, `/cgi-bin/`, `/etc/hosts`, `/etc/passwd`), exploit scanners (`Lkx-Apache2449TraversalPlugin`, `leakix.net`, `nuclei`, `sqlmap`, `nikto`, `nmap`, `zgrab`), and RCE/SQLi/JNDI payloads.
-  - Alerts carrying verified exploit indicators are locked as **True Positive (`tp`)** even when the HTTP status is `400`/`403`/`404` or when a local LLM attempts to downgrade the cluster.
-- **Focused Triage Drill-Down**: Clicking **Buka di Triage** on any AI Triage group opens `#/triage` filtered exclusively to that group's member `alert_ids` while opening the first alert in the detail inspector.
-
-### 7. Review & Triage Workflow
+### 6. Review & Triage Workflow
 - Flag alerts as Pending or Reviewed, individually or in batch.
 - **Shift + Click** range selection for fast bulk operations.
 - Selection survives page re-renders and filter changes (Set-based state, not DOM checkboxes).
 - Tenant-scoped selection prevents cross-tenant contamination.
 - Quick filter presets: 403 Forbidden, 404 Probes, Repeating, Bot traffic, Curl requests, Non-HTTP, plus `Alert terkait (N)` group filter pills.
 
-### 8. Incident Case Management
-- Group selected alerts into named incident cases with category, severity, analysis, conclusion, and recommendation, or save AI Triage groups directly to Incidents in one click (**Simpan ke Insiden**).
+### 7. Incident Case Management
+- Group selected alerts into named incident cases with category, severity, analysis, conclusion, and recommendation.
 - Add or remove evidence (alert group members) from the inspector or case editor.
 - Tenant-scoped case policy: a scoped case must have evidence in that tenant.
 
@@ -135,7 +114,7 @@ produced it.
 |---|---|---|
 | **Read** | Parse ES hits, JSONL, paste, Active Response JSON, Vulnerability Detector metadata. | Normalized alert + nested origin. |
 | **Classify** | Rule profile + groups + payload/UA exploit indicators + severity + context. Unknown rules stay `needs_review`. | `verdict`, `role`, `priority`, `confidence`, `signals`, `reason`. |
-| **Correlate & AI Triage** | Link responses to origins; cluster by rule description or host + rule per tenant; enforce 17:00 WIB daily window; optional local Ollama review with `lock_tp` guardrail. | Canonical single-tenant groups + `chain` + persistent AI triage state. |
+| **Correlate** | Link responses to origins; cluster host + rule per tenant without splitting on rotating source IPs. | Canonical single-tenant groups + `chain`. |
 | **Triage** | Review status, `alert_ids` group drill-down, filters, selection, incident cases. | Scoped evidence and case narrative. |
 | **Deliver** | HTML, DOCX, XLSX, TSV, Markdown. | Bounded, scoped, redaction-aware output. |
 
@@ -164,8 +143,7 @@ the architecture:
    semantics. Arbiter therefore keeps semantic rule profiles explicit and sends
    unknown high-severity rules to `needs_review`.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full data contracts,
-classification policy, correlation rules, and failure modes.
+See [`docs/ARSITEKTUR.md`](docs/ARSITEKTUR.md) and [`docs/DOKUMENTASI.md`](docs/DOKUMENTASI.md) for architecture contracts, classification policy, correlation rules, and operational workflows.
 
 ---
 
@@ -179,26 +157,27 @@ app/
 ├── database.py                     # PostgreSQL layer, profile switching & schema migration
 ├── parser.py                       # Multi-format log dissector
 ├── wazuh_intel.py                  # Read nested alerts, payload indicators, classify, correlate
-├── ai_triage.py                    # Local Ollama + heuristic triage, tenant/17:00 WIB windowing
-├── settings.py                     # Wazuh Indexer, Realtime & AI configuration store
+├── settings.py                     # Wazuh Indexer, Exclusions & Realtime configuration store
 ├── secure_store.py                 # Local Fernet encryption for credentials at rest
 ├── core.py                         # Normalization, deduplication, correlation
 ├── privacy.py                      # Deterministic redactor
 ├── exports.py                      # .docx, .xlsx, Markdown, HTML, TSV
 ├── static/
 │   ├── fonts/                      # IBM Plex Sans/Mono (local, OFL)
-│   ├── styles/                     # Token-driven CSS (4 sheets)
-│   │   ├── tokens.css              # Design token custom properties
+│   ├── styles/                     # Token-driven CSS (6 sheets)
+│   │   ├── tokens.css              # Design token custom properties (Garnet default)
+│   │   ├── themes.css              # Theme overrides (garnet, dark, light, midnight, etc.)
 │   │   ├── base.css                # Reset, typography
 │   │   ├── shell.css               # Sidebar, workspace grid, responsive
-│   │   └── components.css          # All component styles
+│   │   ├── components.css          # All component styles
+│   │   └── ledger.css              # Evidence ledger table layout
 │   └── js/                         # Modular ES features
 │       ├── app.js                  # Shell controller + hash router integration
-│       ├── router.js               # Hash router (#/triage, #/ai-triage, #/incidents/:id, …)
+│       ├── router.js               # Hash router (#/triage, #/incidents/:id, …)
 │       ├── api/client.js           # Same-origin fetch wrapper
 │       ├── state/                  # Scope, selection, navigation, triage, workspace
 │       ├── ui/primitives.js        # Shared UI utilities
-│       └── features/               # triage/, flags/, monitoring/, audit/, stats/, incidents/, ai-triage/, realtime/, pull/, imports/, reports/, database/, settings/, wazuh-queries/, error-codes/
+│       └── features/               # triage/, flags/, monitoring/, audit/, stats/, incidents/, realtime/, pull/, imports/, reports/, database/, settings/, wazuh-queries/, error-codes/
 ```
 
 - **Backend**: Python 3.11+, FastAPI, Uvicorn, Psycopg 3
@@ -217,12 +196,15 @@ app/
 
 ### Method A: Standalone Docker Setup (Fastest for new users)
 
+Works directly after `git clone` without creating `.env` manually (binds PostgreSQL to `127.0.0.1:5432` and initializes schema automatically):
+
 ```bash
 git clone https://github.com/Nothrovo/Arbiter.git
 cd Arbiter
+# Optional: copy .env.example to .env to set a custom ARBITER_ADMIN_PASSWORD / POSTGRES_PASSWORD
 docker compose --profile standalone up -d --build
 ```
-Open **`http://localhost:8000`**. Database and schemas are pre-configured.
+Open **`http://localhost:8000`**. Database and schemas are pre-configured automatically on startup.
 
 ---
 
@@ -230,7 +212,7 @@ Open **`http://localhost:8000`**. Database and schemas are pre-configured.
 
 ```bash
 cp .env.example .env
-# Edit .env: DATABASE_URL=postgresql://user:***@127.0.0.1:5432/abuseip
+# Edit .env: set DATABASE_URL=postgresql://user:password@127.0.0.1:5432/arbiter
 docker compose up -d --build
 ```
 Open **`http://localhost:8000`**.
@@ -251,7 +233,7 @@ Then set the read-only endpoint in Arbiter's `.env`:
 REMOTE_DATABASE_URL=postgresql://ip_intel_read_login:CHANGE_ME@127.0.0.1:5433/ip_intel
 ```
 
-Keep `DATABASE_URL` on `127.0.0.1:5432` (Arbiter's own `arbiter-db`) and do **not** change Neuropetra's internal Postgres port. Full runbook: `Neuropetra-IP/docs/ARBITER-NEUROPETRA-INTEGRATION.md`.
+Keep `DATABASE_URL` on `127.0.0.1:5432` (Arbiter's own `arbiter-db`) and do **not** change Neuropetra's internal Postgres port.
 
 If Arbiter also runs as a systemd service (`Arbiter.service`), disable it before starting the container — both bind port `8000`.
 
@@ -259,13 +241,34 @@ If Arbiter also runs as a systemd service (`Arbiter.service`), disable it before
 
 ### Method C: Local Python Setup (Without Docker)
 
+Ensure a **PostgreSQL 16+** database is running and initialized (`docker/postgres/init.sql` or created database matching `DATABASE_URL` in `.env`):
+
 ```bash
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# Edit DATABASE_URL (and optionally ARBITER_ADMIN_PASSWORD) in .env
 ./start.sh
 ```
+
+On Windows PowerShell (instead of `./start.sh`):
+
+```powershell
+.venv\Scripts\Activate.ps1
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+---
+
+### Initial Login Credentials
+
+On a fresh database, Arbiter seeds an initial administrator account from environment variables (or the safe local defaults when unset):
+
+- **Username:** `admin` *(or `ARBITER_ADMIN_USER`)*
+- **Password:** `arbiter123` *(or `ARBITER_ADMIN_PASSWORD`)*
+
+> **Important:** Change the default password immediately after first login via **Pengaturan → Manajemen Pengguna**, or set `ARBITER_ADMIN_PASSWORD` in `.env` before the first boot.
 
 ---
 
@@ -273,17 +276,15 @@ cp .env.example .env
 
 1. **Navigate to Impor** (`#/imports`) or **Realtime** (`#/realtime`) — paste/upload your raw Wazuh / Elasticsearch JSON or pull live alerts from Wazuh Indexer. Alerts are parsed, nested Active Response origins are read, classified, deduplicated, and enriched.
 
-2. **Select Tenant** — use the workspace selector in the utility bar (or inside AI Triage) to isolate by tenant (e.g. `wicida`, `sgu`) or view all tenants.
+2. **Select Tenant** — use the workspace selector in the utility bar to isolate by tenant (e.g. `wicida`, `sgu`) or view all tenants.
 
-3. **Run AI Triage** (`#/ai-triage`) — choose tenant, severity band (`Low 0–6`, `Medium 7–11`, `High 12–14`, `Critical 15+`), custom alert limit, and grouping basis (`Deskripsi Rule` or `Host / Agent + Rule`). Review True Positive / False Positive groups (saved automatically with a daily **17:00 WIB** window cutoff), click **Buka di Triage** to inspect only the alerts in that group, or click **Simpan ke Insiden** to persist groups as incident cases.
+3. **Triage** (`#/triage`) — filter with presets (403, 404 Probes, Bot, Curl, Repeating) or group `alert_ids`, sort by severity/time/hits. Click any alert to open the sidebar inspector with full details, nested origin, classification signals, and IP intel.
 
-4. **Triage** (`#/triage`) — filter with presets (403, 404 Probes, Bot, Curl, Repeating) or group `alert_ids`, sort by severity/time/hits. Click any alert to open the sidebar inspector with full details, nested origin, classification signals, and IP intel.
+4. **Review correlation** — click **Korelasi** to see host+rule groups, linked Active Response evidence, source-IP facets, and ordered stages. Responses stay attached to their origin instead of appearing as separate attacks.
 
-5. **Review correlation** — click **Korelasi** to see host+rule groups, linked Active Response evidence, source-IP facets, and ordered stages. Responses stay attached to their origin instead of appearing as separate attacks.
+5. **Group into Incident** — Shift+Click to select alerts, click "Buat insiden" on the selection toolbar. Add title, category, severity, analysis, conclusion, and recommendation.
 
-6. **Group into Incident** — Shift+Click to select alerts, click "Buat insiden" on the selection toolbar. Add title, category, severity, analysis, conclusion, and recommendation.
-
-7. **Export** (`#/reports`) — choose scope (current filter, incident case, or selected alerts), pick format (Clipboard HTML, .docx, .xlsx, TSV, Markdown), and export.
+6. **Export** (`#/reports`) — choose scope (current filter, incident case, or selected alerts), pick format (Clipboard HTML, .docx, .xlsx, TSV, Markdown), and export.
 
 ---
 
@@ -295,14 +296,12 @@ npm test
 # or directly:
 node --test tests/frontend/*.test.mjs
 
-# Backend tests — safe isolated suites
-.venv/bin/python -m unittest tests.test_wazuh_intel tests.test_parser \
-  tests.test_exports tests.test_privacy tests.test_dedup tests.test_ui_api \
-  tests.test_ui_safety tests.test_settings tests.test_stats \
-  tests.test_triage_scope tests.test_database_trust tests.test_ai_triage
-
-# Design system lint
-npx -y @google/design.md@0.4.0 lint docs/ui-ux-redesign/DESIGN.md
+# Backend tests — safe isolated suites (do NOT run tests.test_api against live DB)
+PYTHONPATH=.venv/lib/python3.14/site-packages python3 -m unittest \
+  tests.test_wazuh_intel tests.test_parser tests.test_exports tests.test_privacy \
+  tests.test_dedup tests.test_ui_api tests.test_ui_safety tests.test_settings \
+  tests.test_stats tests.test_triage_scope tests.test_database_trust \
+  tests.test_intel_cache tests.test_flags -q
 ```
 
 ---
@@ -318,4 +317,4 @@ npx -y @google/design.md@0.4.0 lint docs/ui-ux-redesign/DESIGN.md
 
 ## 📄 License
 
-Distributed under the **MIT License**. See `LICENSE` for more information.
+Distributed under the **MIT License**.

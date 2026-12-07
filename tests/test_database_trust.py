@@ -292,3 +292,41 @@ class DatabaseTrustTests(unittest.TestCase):
                 self.db.purge_alerts(fake_conn, tenant='Alpha', dry_run=True)
             self.assertEqual(ctx.exception.status_code, 409)
             self.assertIn('beralih', ctx.exception.detail)
+
+    def test_remote_read_only_connection_sets_read_only_option(self):
+        connection = MagicMock()
+        self.db.psycopg.connect.side_effect = None
+        self.db.psycopg.connect.return_value = connection
+        self.db.set_active_profile('remote')
+        self.addCleanup(self.db.set_active_profile, 'local')
+        self.db.get_db_connection()
+        kwargs = self.db.psycopg.connect.call_args.kwargs
+        self.assertEqual(kwargs.get('options'), '-c default_transaction_read_only=on')
+
+    def test_purge_alerts_freezes_cutoff_and_excludes_empty_timestamps(self):
+        fake_conn = MagicMock(spec=['__enter__', '__exit__', 'execute'])
+        fake_conn.__enter__.return_value.execute.return_value.fetchone.return_value = {'n': 4}
+        cur_mock = MagicMock()
+        cur_mock.rowcount = 4
+        fake_conn.__enter__.return_value.execute.return_value = cur_mock
+
+        with patch.object(self.api, 'get_db', return_value=fake_conn):
+            prev = self.client.post('/api/database/purge-alerts', json={'older_than_days': 30, 'dry_run': True})
+            self.assertEqual(prev.status_code, 200, prev.text)
+            token = prev.json()['preview_token']
+            preview_cutoff = self.db._preview_registry[token]['extra']['cutoff']
+
+            # Even if wall clock jumps forward, execution reuses frozen preview_cutoff & keeps timestamp <> ''
+            with patch('time.sleep'):
+                exec_res = self.client.post('/api/database/purge-alerts', json={
+                    'older_than_days': 30,
+                    'dry_run': False,
+                    'preview_token': token,
+                })
+            self.assertEqual(exec_res.status_code, 200, exec_res.text)
+            delete_call = fake_conn.__enter__.return_value.execute.call_args
+            self.assertIn("timestamp <> ''", delete_call.args[0])
+            self.assertEqual(delete_call.args[1], [preview_cutoff])
+
+        bad_raw = self.client.post('/api/database/purge-raw', json={'retention_days': 30, 'dry_run': 'false'})
+        self.assertEqual(bad_raw.status_code, 400, bad_raw.text)

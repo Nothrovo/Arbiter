@@ -8,14 +8,12 @@ import {
   exclusionFieldLabel,
   exclusionMatchLabel,
   exclusionRuleStats,
-  normalizeOllamaBaseUrl,
   normalizeSettings,
   parseRealtimeSeverity,
   realtimeLabel,
   realtimeSeverityLabel,
   realtimeSeveritySelection,
   wazuhSummary,
-  aiLabel,
 } from './model.js';
 
 export async function mount(ctx) {
@@ -28,7 +26,6 @@ export async function mount(ctx) {
     ['wazuh', 'Wazuh Indexer', 'pulse'],
     ['realtime', 'Monitor realtime', 'refresh'],
     ['exclusions', 'Pengecualian', 'shield'],
-    ['ai', 'AI Triage', 'spark'],
     ['intel', 'IP Intel & Live Enrich', 'search'],
     ['display', 'Tampilan', 'settings'],
     ['users', 'Manajemen Pengguna', 'cases'],
@@ -47,7 +44,6 @@ export async function mount(ctx) {
     const form = root.querySelector('#settings-form');
     if (!form) return null;
     const parsedSev = parseRealtimeSeverity(form.elements.realtime_severity?.value);
-    const cleanedBaseUrl = normalizeOllamaBaseUrl(form.elements.ai_base_url.value);
     const data = {
       wazuh: {
         enabled: form.elements.wazuh_enabled.checked,
@@ -63,12 +59,6 @@ export async function mount(ctx) {
         max_alerts: Number(form.elements.max_alerts.value) || 500,
         min_rule_level: parsedSev.min_rule_level,
         max_rule_level: parsedSev.max_rule_level,
-      },
-      ai: {
-        enabled: form.elements.ai_enabled.checked,
-        base_url: cleanedBaseUrl,
-        model: form.elements.ai_model.value.trim(),
-        timeout_seconds: Number(form.elements.ai_timeout_seconds.value) || 90,
       },
       intel: {
         web_url: (form.elements.intel_web_url?.value || '').trim().replace(/\/ip\/?$/i, '').replace(/\/+$/, '') || 'http://localhost:3001',
@@ -97,14 +87,6 @@ export async function mount(ctx) {
     else delete slot.dataset.kind;
   };
 
-  const renderAIStatus = (message, kind = '') => {
-    const slot = root.querySelector('#ai-test-status');
-    if (!slot) return;
-    slot.textContent = message;
-    if (kind) slot.dataset.kind = kind;
-    else delete slot.dataset.kind;
-  };
-
   const renderIntelStatus = (message, kind = '') => {
     const slot = root.querySelector('#intel-cache-status');
     if (!slot) return;
@@ -122,6 +104,7 @@ export async function mount(ctx) {
   };
 
   async function testIntelSidecar(button) {
+    const form = root.querySelector('#settings-form');
     const urlInput = form?.elements?.intel_sidecar_url;
     const ipInput = root.querySelector('#intel-sidecar-ip');
     const sidecarUrl = String(urlInput?.value || '').trim();
@@ -213,26 +196,6 @@ export async function mount(ctx) {
     }
   }
 
-  async function testModel(button) {
-    const draft = collect();
-    if (!draft) return;
-    if (!draft.ai.base_url) { renderAIStatus('Isi Base URL Ollama terlebih dahulu.', 'error'); return; }
-    if (!draft.ai.model) { renderAIStatus('Isi nama model terlebih dahulu.', 'error'); return; }
-    button.disabled = true;
-    renderAIStatus('Memeriksa model di Ollama…');
-    try {
-      await json('/api/ai/test', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({base_url: draft.ai.base_url, model: draft.ai.model}), signal,
-      });
-      renderAIStatus('Model tersedia di Ollama.', 'success');
-    } catch (error) {
-      if (error.name !== 'AbortError') renderAIStatus(error.message, 'error');
-    } finally {
-      button.disabled = false;
-    }
-  }
-
   function renderExclusionRows(data) {
     const rules = data.exclusions?.rules || [];
     if (!rules.length) {
@@ -260,7 +223,6 @@ export async function mount(ctx) {
     const data = settings;
     const wazuh = data.wazuh;
     const realtime = data.realtime;
-    const ai = data.ai;
     const exclusions = data.exclusions || {enabled: true, rules: []};
     const exStats = exclusionRuleStats(data);
     root.innerHTML = `
@@ -406,41 +368,6 @@ export async function mount(ctx) {
             <button class="button" type="button" data-action="import-exclusions">${icon('upload')} Impor dari query</button>
             <span class="inline-status" id="exclusion-import-status" role="status"></span>
           </div>
-        </section>
-
-        <section class="form-section" data-settings-panel="ai" ${activePanel==='ai'?'':'hidden'}>
-          <div class="split">
-            <div>
-              <h2 class="section-heading">AI Triage</h2>
-              <p class="meta">Klasifikasi True Positive / False Positive memakai model lokal lewat Ollama. Hanya field terstruktur yang sudah disanitasi yang dikirim; raw log, <span class="mono">data</span>, dan <span class="mono">full_log</span> tidak pernah dikirim. Bila model tidak tersedia, Arbiter memakai heuristik deterministik dan memberi label yang jelas.</p>
-            </div>
-            <span class="badge ${ai.enabled ? 'success' : 'neutral'}"><span class="status-dot"></span>${ai.enabled ? 'AI lokal aktif' : 'Heuristik lokal'}</span>
-          </div>
-
-          <label class="checkbox-label"><input type="checkbox" name="ai_enabled" ${ai.enabled ? 'checked' : ''}> Aktifkan klasifikasi AI lokal</label>
-
-          <div class="form-grid">
-            <div class="field">
-              <label for="ai-base-url">Base URL Ollama</label>
-              <input class="input mono" id="ai-base-url" name="ai_base_url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:11434 atau http://192.168.x.x:11434" value="${esc(ai.base_url)}">
-              <span class="meta">Mendukung loopback (localhost / 127.0.0.1 / ::1) dan IP jaringan lokal / LAN (192.168.x.x / 10.x.x.x / 172.16–31.x.x). Path <span class="mono">/api/generate</span> dibersihkan otomatis.</span>
-            </div>
-            <div class="field">
-              <label for="ai-model">Model</label>
-              <input class="input mono" id="ai-model" name="ai_model" type="text" autocomplete="off" spellcheck="false" value="${esc(ai.model)}">
-              <span class="meta">Tag Ollama Hugging Face GGUF.</span>
-            </div>
-            <div class="field">
-              <label for="ai-timeout">Timeout (detik)</label>
-              <input class="input" id="ai-timeout" name="ai_timeout_seconds" type="number" min="10" max="180" step="1" value="${esc(ai.timeout_seconds)}">
-            </div>
-          </div>
-
-          <div class="settings-actions">
-            <button class="button" type="button" data-action="test-model">${icon('spark')} Tes model</button>
-            <span class="inline-status" id="ai-test-status" role="status"></span>
-          </div>
-          <p class="meta">${esc(aiLabel(data))}</p>
         </section>
 
         <section class="form-section" data-settings-panel="intel" ${activePanel==='intel'?'':'hidden'}>
@@ -787,8 +714,6 @@ export async function mount(ctx) {
     }
     const connectionButton = event.target.closest('[data-action=test-connection]');
     if (connectionButton) { await testConnection(connectionButton); return; }
-    const modelButton = event.target.closest('[data-action=test-model]');
-    if (modelButton) { await testModel(modelButton); return; }
     const intelCacheButton = event.target.closest('[data-action=test-intel-cache]');
     if (intelCacheButton) { await testIntelCache(intelCacheButton); return; }
     const intelSidecarButton = event.target.closest('[data-action=test-intel-sidecar]');

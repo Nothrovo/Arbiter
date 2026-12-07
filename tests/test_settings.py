@@ -792,6 +792,210 @@ class SettingsAPITests(unittest.TestCase):
         relogin_admin = self.client.post("/api/auth/login", json={"username": admin_user, "password": admin_pass})
         self.assertEqual(relogin_admin.json()["user"]["theme"], "garnet")
 
+    def test_session_token_rejects_plaintext_json_and_wrong_type(self):
+        from starlette.requests import Request
+        from app.auth import create_session_token, verify_session_token
+        from app.secure_store import encrypt_text
+
+        forged_json = json.dumps({"u": "admin", "r": "admin", "d": "Admin", "exp": 9999999999})
+        self.assertIsNone(verify_session_token(forged_json))
+
+        non_session_fernet = encrypt_text(forged_json)
+        self.assertIsNone(verify_session_token(non_session_fernet))
+
+        valid_token = create_session_token({"username": "admin", "role": "admin", "display_name": "Admin"})
+        claims = verify_session_token(valid_token)
+        self.assertIsNotNone(claims)
+        self.assertEqual(claims["username"], "admin")
+
+        # Unauthenticated forged cookie against API returns 401 when enforced
+        self.client.cookies.clear()
+        forged_res = self.client.get(
+            "/api/auth/users",
+            headers={"x-arbiter-auth-enforce": "1", "authorization": f"Bearer {forged_json}"},
+        )
+        self.assertEqual(forged_res.status_code, 401, forged_res.text)
+
+        # _extract_request_user must fail closed (return None) if DB lookup raises
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/auth/me",
+            "headers": [(b"x-arbiter-token", valid_token.encode("utf-8"))],
+        }
+        req = Request(scope)
+        with patch.object(self.api, "get_db", side_effect=RuntimeError("db down")):
+            self.assertIsNone(self.api._extract_request_user(req))
+
+    def test_normalize_wazuh_timestamp_now_and_gzip_probe(self):
+        import gzip
+        from app.settings import _normalize_wazuh_timestamp, test_wazuh_connection
+
+        now_ts = _normalize_wazuh_timestamp("now")
+        self.assertRegex(now_ts, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+0000$")
+
+        compressed = gzip.compress(b'{"count": 17}')
+
+        class GzipResponse:
+            status = 200
+            headers = {"Content-Encoding": "gzip"}
+
+            def read(self, limit):
+                return compressed
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                return GzipResponse()
+
+        with patch("app.settings.urllib.request.build_opener", return_value=FakeOpener()):
+            result = test_wazuh_connection(
+                indexer_url="https://wazuh.lab:9200",
+                username="analyst",
+                password="secret",
+                index_pattern="wazuh-alerts-*",
+                verify_tls=True,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 17)
+
+    def test_p1_session_revocation_csrf_rbac_ssrf_and_security_headers(self):
+        from app.auth import _default_admin_credentials
+        from app.intel import parse_sidecar_candidates
+        from app.settings import normalize_sidecar_urls
+
+        admin_user, admin_pass = _default_admin_credentials()
+        enforced = {"x-arbiter-auth-enforce": "1"}
+
+        self.client.cookies.clear()
+        login_res = self.client.post("/api/auth/login", json={"username": admin_user, "password": admin_pass})
+        self.assertEqual(login_res.status_code, 200, login_res.text)
+        self.assertEqual(login_res.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(login_res.headers.get("x-frame-options"), "DENY")
+        self.assertIn("samesite=strict", login_res.headers.get("set-cookie", "").lower())
+        admin_token = login_res.json()["token"]
+
+        # Create analyst account
+        c_res = self.client.post("/api/auth/users", json={
+            "username": "p1_analyst",
+            "password": "SyntheticPass123",
+            "role": "analyst",
+        }, headers={"Authorization": f"Bearer {admin_token}", **enforced})
+        self.assertEqual(c_res.status_code, 200, c_res.text)
+
+        # Cookie CSRF protection: cross-origin rejected (403), same-origin accepted (200)
+        evil_csrf = self.client.put(
+            "/api/auth/me/theme",
+            json={"theme": "dark"},
+            headers={"Origin": "https://evil.example", **enforced},
+        )
+        self.assertEqual(evil_csrf.status_code, 403, evil_csrf.text)
+
+        ok_csrf = self.client.put(
+            "/api/auth/me/theme",
+            json={"theme": "dark"},
+            headers={"Origin": "http://testserver", **enforced},
+        )
+        self.assertEqual(ok_csrf.status_code, 200, ok_csrf.text)
+
+        # Logout revokes previous admin token
+        logout_res = self.client.post("/api/auth/logout", headers={"Origin": "http://testserver"})
+        self.assertEqual(logout_res.status_code, 200, logout_res.text)
+        revoked = self.client.get("/api/auth/users", headers={"Authorization": f"Bearer {admin_token}", **enforced})
+        self.assertEqual(revoked.status_code, 401, revoked.text)
+
+        # Re-login as analyst -> probe endpoints must be 403; password change revokes old analyst token
+        self.client.cookies.clear()
+        a_login = self.client.post("/api/auth/login", json={"username": "p1_analyst", "password": "SyntheticPass123"})
+        self.assertEqual(a_login.status_code, 200, a_login.text)
+        a_headers = {"Authorization": f"Bearer {a_login.json()['token']}", **enforced}
+        for path, payload in (
+            ("/api/intel/sidecar/test", {"sidecar_url": "http://127.0.0.1:8899", "ip": "8.8.8.8"}),
+            ("/api/intel/cache/test", {}),
+        ):
+            r = self.client.post(path, json=payload, headers=a_headers)
+            self.assertEqual(r.status_code, 403, f"expected 403 for analyst on {path}, got {r.status_code}")
+
+        # Admin password update revokes analyst token
+        self.client.cookies.clear()
+        re_admin = self.client.post("/api/auth/login", json={"username": admin_user, "password": admin_pass})
+        new_admin_h = {"Authorization": f"Bearer {re_admin.json()['token']}", **enforced}
+        upd = self.client.put("/api/auth/users/p1_analyst", json={"password": "NewSyntheticPass999"}, headers=new_admin_h)
+        self.assertEqual(upd.status_code, 200, upd.text)
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get("/api/tenants", headers=a_headers).status_code, 401)
+
+        # Saved Wazuh password cannot be exfiltrated to a different indexer_url without explicit password
+        self.client.put(
+            "/api/settings",
+            json={"wazuh": {"indexer_url": "https://wazuh.lab:9200", "username": "wuser", "password": "SavedWazuhSecret"}},
+            headers=new_admin_h,
+        )
+        exfil = self.client.post(
+            "/api/settings/wazuh/test",
+            json={"indexer_url": "http://127.0.0.1:9999"},
+            headers=new_admin_h,
+        )
+        self.assertEqual(exfil.status_code, 400, exfil.text)
+
+        # IMDS / link-local & non-HTTP schemes rejected
+        with self.assertRaises(ValueError):
+            normalize_sidecar_urls("http://169.254.169.254:80")
+        self.assertEqual(parse_sidecar_candidates("file:///etc/passwd, http://169.254.169.254:80, http://127.0.0.1:8899"), ["http://127.0.0.1:8899"])
+
+    def test_p2_csp_input_guards_pull_limits_and_ai_removal(self):
+        from fastapi import HTTPException
+        from app.core import normalize_alert
+        from app.filters import normalize_filter
+        from app.pull_jobs import start_pull_job
+
+        # AI triage endpoints removed cleanly
+        self.assertIn(self.client.get("/api/ai/triage").status_code, (404, 405))
+        self.assertIn(self.client.post("/api/ai/test", json={}).status_code, (404, 405))
+
+        # CSP security header present
+        health = self.client.get("/api/health")
+        self.assertEqual(health.status_code, 200)
+        csp = health.headers.get("content-security-policy", "")
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("object-src 'none'", csp)
+        self.assertIn("base-uri 'self'", csp)
+
+        # Invalid alert_count and alert_ids return explicit 400 / 422 instead of 500
+        bad_audit = self.client.post("/api/monitoring/audit-log", json={"title": "x", "alert_count": "not-a-number"})
+        self.assertEqual(bad_audit.status_code, 400)
+
+        bad_enrich = self.client.post("/api/intel/enrich", json={"alert_ids": ["abc"], "ips": []})
+        self.assertEqual(bad_enrich.status_code, 422)
+
+        # Filter validation rejects string operators on int fields and >32-bit values
+        with self.assertRaises(HTTPException):
+            normalize_filter({"field": "rule.level", "op": "regex", "value": "12"})
+        with self.assertRaises(HTTPException):
+            normalize_filter({"field": "rule.level", "op": "is", "value": "9999999999999"})
+
+        # Pull job chunk_days & MAX_WINDOWS bounds
+        with self.assertRaises(ValueError):
+            start_pull_job({"indexer_url": "https://wazuh.lab:9200", "chunk_days": "invalid"})
+        with self.assertRaises(ValueError):
+            start_pull_job({
+                "indexer_url": "https://wazuh.lab:9200",
+                "time_from": "2026-01-01T00:00:00Z",
+                "time_to": "2026-06-01T00:00:00Z",
+                "chunk_days": 1,
+            })
+
+        # normalize_alert guards against non-dict and non-numeric rule level
+        with self.assertRaises(ValueError):
+            normalize_alert("not-a-dict")  # type: ignore[arg-type]
+        norm = normalize_alert({"rule": {"id": "100", "level": "high"}, "full_log": "hello"})
+        self.assertEqual(norm["rule_level"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

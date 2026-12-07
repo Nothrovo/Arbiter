@@ -16,6 +16,7 @@ export async function mount(ctx) {
   let route;
   try {route = incidentRoute(ctx.route);} catch (error) {
     root.innerHTML = errorState(error.message);
+    root.querySelector('[data-action="retry"]')?.addEventListener('click', () => ctx.navigate('/incidents'), events);
     return cleanup;
   }
   const active = () => !signal.aborted && !lifecycle.signal.aborted;

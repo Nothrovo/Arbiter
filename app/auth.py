@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -27,6 +28,7 @@ VALID_ROLES = {"admin", "director", "analyst"}
 DEFAULT_THEME = "garnet"
 VALID_THEMES = ("garnet", "dark", "light", "midnight", "ember", "forest", "violet", "contrast")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
+_auth_users_lock = threading.RLock()
 
 
 def normalize_theme(value: Any) -> str:
@@ -95,6 +97,7 @@ def _load_raw_users(conn) -> list[dict[str, Any]]:
         "display_name": "Administrator",
         "role": "admin",
         "theme": DEFAULT_THEME,
+        "token_version": 1,
         "password_hash": _hash_password(admin_pass),
         "created_at": now,
         "updated_at": now,
@@ -106,6 +109,20 @@ def _load_raw_users(conn) -> list[dict[str, Any]]:
     return seeded
 
 
+def _lock_auth_row(conn) -> None:
+    """Acquire a PostgreSQL row lock on auth_users during write transactions."""
+    if not callable(getattr(conn, "transaction", None)):
+        return
+    try:
+        with conn.transaction():
+            conn.execute(
+                "SELECT value FROM wazuh.app_settings WHERE key = %s FOR UPDATE",
+                (AUTH_USERS_KEY,),
+            )
+    except Exception:
+        pass
+
+
 def _save_raw_users(conn, users: list[dict[str, Any]]) -> None:
     save_document(conn, AUTH_USERS_KEY, {"users": users})
 
@@ -115,14 +132,23 @@ def list_users(conn) -> list[dict[str, Any]]:
     return [sanitize_user(u) for u in users]
 
 
-def get_user(conn, username: str) -> dict[str, Any] | None:
+def get_user_with_version(conn, username: str) -> tuple[dict[str, Any], int] | None:
     target = str(username or "").strip().lower()
     if not target:
         return None
     for user in _load_raw_users(conn):
         if str(user.get("username") or "").strip().lower() == target:
-            return sanitize_user(user)
+            try:
+                ver = max(1, int(user.get("token_version") or 1))
+            except (TypeError, ValueError):
+                ver = 1
+            return sanitize_user(user), ver
     return None
+
+
+def get_user(conn, username: str) -> dict[str, Any] | None:
+    found = get_user_with_version(conn, username)
+    return found[0] if found else None
 
 
 def authenticate_user(conn, username: str, password: str) -> dict[str, Any] | None:
@@ -159,23 +185,26 @@ def create_user(
         raise ValueError("Role harus 'admin', 'director', atau 'analyst'.")
     clean_display = str(display_name or "").strip()[:100] or clean_username
 
-    users = _load_raw_users(conn)
-    if any(str(u.get("username") or "").strip().lower() == clean_username.lower() for u in users):
-        raise ValueError(f"Username '{clean_username}' sudah terdaftar.")
+    with _auth_users_lock:
+        _lock_auth_row(conn)
+        users = _load_raw_users(conn)
+        if any(str(u.get("username") or "").strip().lower() == clean_username.lower() for u in users):
+            raise ValueError(f"Username '{clean_username}' sudah terdaftar.")
 
-    now = datetime.now(timezone.utc).isoformat()
-    record = {
-        "username": clean_username,
-        "display_name": clean_display,
-        "role": clean_role,
-        "theme": normalize_theme(theme),
-        "password_hash": _hash_password(password),
-        "created_at": now,
-        "updated_at": now,
-    }
-    users.append(record)
-    _save_raw_users(conn, users)
-    return sanitize_user(record)
+        now = datetime.now(timezone.utc).isoformat()
+        record = {
+            "username": clean_username,
+            "display_name": clean_display,
+            "role": clean_role,
+            "theme": normalize_theme(theme),
+            "token_version": 1,
+            "password_hash": _hash_password(password),
+            "created_at": now,
+            "updated_at": now,
+        }
+        users.append(record)
+        _save_raw_users(conn, users)
+        return sanitize_user(record)
 
 
 def update_user(
@@ -190,43 +219,56 @@ def update_user(
     target = str(username or "").strip().lower()
     if not target:
         raise ValueError("Username tidak valid.")
-    users = _load_raw_users(conn)
-    idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
-    if idx is None:
-        raise ValueError("Pengguna tidak ditemukan.")
+    with _auth_users_lock:
+        _lock_auth_row(conn)
+        users = _load_raw_users(conn)
+        idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
+        if idx is None:
+            raise ValueError("Pengguna tidak ditemukan.")
 
-    record = dict(users[idx])
-    if role is not None and str(role).strip() != "":
-        clean_role = str(role).strip().lower()
-        if clean_role not in VALID_ROLES:
-            raise ValueError("Role harus 'admin', 'director', atau 'analyst'.")
-        if record.get("role") == "admin" and clean_role != "admin":
-            admin_count = sum(1 for u in users if str(u.get("role") or "") == "admin")
-            if admin_count <= 1:
-                raise ValueError("Tidak dapat mengubah role admin terakhir.")
-        record["role"] = clean_role
+        record = dict(users[idx])
+        revoke_sessions = False
+        if role is not None and str(role).strip() != "":
+            clean_role = str(role).strip().lower()
+            if clean_role not in VALID_ROLES:
+                raise ValueError("Role harus 'admin', 'director', atau 'analyst'.")
+            if record.get("role") == "admin" and clean_role != "admin":
+                admin_count = sum(1 for u in users if str(u.get("role") or "") == "admin")
+                if admin_count <= 1:
+                    raise ValueError("Tidak dapat mengubah role admin terakhir.")
+            if clean_role != record.get("role"):
+                revoke_sessions = True
+            record["role"] = clean_role
 
-    if display_name is not None:
-        clean_display = str(display_name).strip()[:100]
-        record["display_name"] = clean_display or record["username"]
+        if display_name is not None:
+            clean_display = str(display_name).strip()[:100]
+            record["display_name"] = clean_display or record["username"]
 
-    if theme is not None and str(theme).strip() != "":
-        clean_theme = str(theme).strip().lower()
-        if clean_theme not in VALID_THEMES:
-            raise ValueError(f"Tema tidak valid. Pilihan: {', '.join(VALID_THEMES)}.")
-        record["theme"] = clean_theme
+        if theme is not None and str(theme).strip() != "":
+            clean_theme = str(theme).strip().lower()
+            if clean_theme not in VALID_THEMES:
+                raise ValueError(f"Tema tidak valid. Pilihan: {', '.join(VALID_THEMES)}.")
+            record["theme"] = clean_theme
 
-    if password is not None and str(password) != "":
-        if len(password) < 6:
-            raise ValueError("Password baru minimal 6 karakter.")
-        if len(password) > 200:
-            raise ValueError("Password terlalu panjang.")
-        record["password_hash"] = _hash_password(password)
+        if password is not None and str(password) != "":
+            if len(password) < 6:
+                raise ValueError("Password baru minimal 6 karakter.")
+            if len(password) > 200:
+                raise ValueError("Password terlalu panjang.")
+            record["password_hash"] = _hash_password(password)
+            revoke_sessions = True
 
-    record["updated_at"] = datetime.now(timezone.utc).isoformat()
-    users[idx] = record
-    _save_raw_users(conn, users)
-    return sanitize_user(record)
+        if revoke_sessions:
+            try:
+                cur_ver = max(1, int(record.get("token_version") or 1))
+            except (TypeError, ValueError):
+                cur_ver = 1
+            record["token_version"] = cur_ver + 1
+
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        users[idx] = record
+        _save_raw_users(conn, users)
+        return sanitize_user(record)
 
 
 def set_user_theme(conn, username: str, theme: str) -> dict[str, Any]:
@@ -237,16 +279,40 @@ def set_user_theme(conn, username: str, theme: str) -> dict[str, Any]:
     target = str(username or "").strip().lower()
     if not target:
         raise ValueError("Username tidak valid.")
-    users = _load_raw_users(conn)
-    idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
-    if idx is None:
-        raise ValueError("Pengguna tidak ditemukan.")
-    record = dict(users[idx])
-    record["theme"] = clean_theme
-    record["updated_at"] = datetime.now(timezone.utc).isoformat()
-    users[idx] = record
-    _save_raw_users(conn, users)
-    return sanitize_user(record)
+    with _auth_users_lock:
+        _lock_auth_row(conn)
+        users = _load_raw_users(conn)
+        idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
+        if idx is None:
+            raise ValueError("Pengguna tidak ditemukan.")
+        record = dict(users[idx])
+        record["theme"] = clean_theme
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        users[idx] = record
+        _save_raw_users(conn, users)
+        return sanitize_user(record)
+
+
+def revoke_user_sessions(conn, username: str) -> None:
+    """Bump a user's token_version so all prior session tokens are invalidated."""
+    target = str(username or "").strip().lower()
+    if not target:
+        return
+    with _auth_users_lock:
+        _lock_auth_row(conn)
+        users = _load_raw_users(conn)
+        idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
+        if idx is None:
+            return
+        record = dict(users[idx])
+        try:
+            cur_ver = max(1, int(record.get("token_version") or 1))
+        except (TypeError, ValueError):
+            cur_ver = 1
+        record["token_version"] = cur_ver + 1
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        users[idx] = record
+        _save_raw_users(conn, users)
 
 
 def delete_user(conn, username: str, *, actor_username: str = "") -> bool:
@@ -255,22 +321,34 @@ def delete_user(conn, username: str, *, actor_username: str = "") -> bool:
         raise ValueError("Username tidak valid.")
     if actor_username and target == actor_username.strip().lower():
         raise ValueError("Anda tidak dapat menghapus akun yang sedang digunakan login.")
-    users = _load_raw_users(conn)
-    idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
-    if idx is None:
-        raise ValueError("Pengguna tidak ditemukan.")
-    if str(users[idx].get("role") or "") == "admin":
-        admin_count = sum(1 for u in users if str(u.get("role") or "") == "admin")
-        if admin_count <= 1:
-            raise ValueError("Tidak dapat menghapus akun admin terakhir.")
-    users.pop(idx)
-    _save_raw_users(conn, users)
-    return True
+    with _auth_users_lock:
+        _lock_auth_row(conn)
+        users = _load_raw_users(conn)
+        idx = next((i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == target), None)
+        if idx is None:
+            raise ValueError("Pengguna tidak ditemukan.")
+        if str(users[idx].get("role") or "") == "admin":
+            admin_count = sum(1 for u in users if str(u.get("role") or "") == "admin")
+            if admin_count <= 1:
+                raise ValueError("Tidak dapat menghapus akun admin terakhir.")
+        users.pop(idx)
+        _save_raw_users(conn, users)
+        return True
 
 
-def create_session_token(user: dict[str, Any], ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
+def create_session_token(
+    user: dict[str, Any],
+    ttl_seconds: int = SESSION_TTL_SECONDS,
+    token_version: int | None = None,
+) -> str:
     now = int(time.time())
+    try:
+        ver = max(1, int(token_version if token_version is not None else (user.get("token_version") or 1)))
+    except (TypeError, ValueError):
+        ver = 1
     payload = {
+        "typ": "session",
+        "v": ver,
         "u": str(user["username"]),
         "r": str(user.get("role") or "analyst"),
         "d": str(user.get("display_name") or user["username"]),
@@ -283,12 +361,15 @@ def create_session_token(user: dict[str, Any], ttl_seconds: int = SESSION_TTL_SE
 def verify_session_token(token: str | None) -> dict[str, Any] | None:
     if not token or not isinstance(token, str):
         return None
+    clean = token.strip()
+    if not is_encrypted(clean):
+        return None
     try:
-        raw = decrypt_text(token.strip())
+        raw = decrypt_text(clean)
         data = json.loads(raw)
     except (SecretStoreError, ValueError, TypeError):
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("typ") != "session":
         return None
     exp = data.get("exp")
     if not isinstance(exp, (int, float)) or int(time.time()) > int(exp):
@@ -297,9 +378,14 @@ def verify_session_token(token: str | None) -> dict[str, Any] | None:
     role = str(data.get("r") or "analyst").strip().lower()
     if not username or role not in VALID_ROLES:
         return None
+    try:
+        ver = max(1, int(data.get("v") or 1))
+    except (TypeError, ValueError):
+        return None
     return {
         "username": username,
         "role": role,
         "display_name": str(data.get("d") or username).strip() or username,
+        "v": ver,
     }
 

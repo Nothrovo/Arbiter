@@ -147,9 +147,8 @@ CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_alert_id ON wazuh.alerts(tena
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_review_timestamp ON wazuh.alerts(is_reviewed, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_review_timestamp ON wazuh.alerts(tenant, is_reviewed, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_reviewed_at ON wazuh.alerts(reviewed_at DESC);
-CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_imported_at ON wazuh.alerts(imported_at DESC);
--- idx_wazuh_alerts_claim_status is created in init_database() AFTER the
--- status/claimed_* columns are added, because existing databases predate them.
+-- idx_wazuh_alerts_claim_status, idx_wazuh_alerts_flag_rule_status, and
+-- idx_wazuh_alerts_imported_at are created in init_database() AFTER ALTER TABLE.
 -- Note: highly-cardinal user_agent, url_path, referer, and arbitrary text pattern
 -- dimensions intentionally do not carry broad btree indexes to prevent bloat on high-volume ingest.
 """
@@ -168,13 +167,29 @@ MAX_PREVIEW_REGISTRY_SIZE = 500
 PROFILE_DOC_KEY = "db_profiles"
 
 
+@contextmanager
+def _safe_savepoint(conn: Any) -> Generator[None, None, None]:
+    """Wrap optional/fallback SQL in a savepoint so errors never poison the transaction."""
+    if callable(getattr(conn, "transaction", None)):
+        with conn.transaction():
+            yield
+    else:
+        yield
+
+
 def _clean_expired_previews_locked(now: float) -> None:
     expired = [tok for tok, item in _preview_registry.items() if now > item.get("expires_at", 0)]
     for tok in expired:
         _preview_registry.pop(tok, None)
 
 
-def create_preview_token(kind: str, profile_id: str, criteria: dict[str, Any], count: int) -> str:
+def create_preview_token(
+    kind: str,
+    profile_id: str,
+    criteria: dict[str, Any],
+    count: int,
+    extra: dict[str, Any] | None = None,
+) -> str:
     with _preview_lock:
         now = time.time()
         _clean_expired_previews_locked(now)
@@ -191,6 +206,7 @@ def create_preview_token(kind: str, profile_id: str, criteria: dict[str, Any], c
             "profile_id": profile_id,
             "criteria": criteria,
             "count": count,
+            "extra": dict(extra or {}),
             "created_at": now,
             "expires_at": now + PREVIEW_TOKEN_TTL,
         }
@@ -272,18 +288,20 @@ def mask_connection_url(url: str) -> str:
 
 
 def get_active_profile_id() -> str:
-    return _active_profile
+    with _profile_lock:
+        return _active_profile
 
 
 def get_active_profile() -> dict[str, Any]:
-    prof = _db_profiles.get(_active_profile, _db_profiles["local"])
-    return {
-        "id": prof["id"],
-        "name": prof["name"],
-        "mode": prof["mode"],
-        "description": prof["description"],
-        "masked_url": mask_connection_url(prof["url"]),
-    }
+    with _profile_lock:
+        prof = _db_profiles.get(_active_profile, _db_profiles["local"])
+        return {
+            "id": prof["id"],
+            "name": prof["name"],
+            "mode": prof["mode"],
+            "description": prof["description"],
+            "masked_url": mask_connection_url(prof["url"]),
+        }
 
 
 def set_active_profile(profile_id: str) -> dict[str, Any]:
@@ -435,16 +453,17 @@ def _load_profile_overrides(conn) -> None:
 
 
 def update_profile_url(profile_id: str, new_url: str) -> dict[str, Any]:
-    if profile_id not in _db_profiles:
-        raise HTTPException(status_code=400, detail=f"Database profile '{profile_id}' not found.")
     new_url = str(new_url).strip()
     if not (new_url.startswith("postgresql://") or new_url.startswith("postgres://")):
         raise HTTPException(status_code=400, detail="Connection URL must start with postgresql://")
     if unquote(urlparse(new_url).password or "") == "***":
         raise HTTPException(status_code=400, detail="Masked URI is display-only. Enter a complete replacement URI.")
-    _db_profiles[profile_id]["url"] = new_url
-    persisted = _persist_profile_overrides() if profile_id != "local" else True
-    result = get_active_profile()
+    with _profile_lock:
+        if profile_id not in _db_profiles:
+            raise HTTPException(status_code=400, detail=f"Database profile '{profile_id}' not found.")
+        _db_profiles[profile_id]["url"] = new_url
+        persisted = _persist_profile_overrides() if profile_id != "local" else True
+        result = get_active_profile()
     result["persisted"] = persisted
     return result
 
@@ -477,9 +496,17 @@ def get_db_connection(profile_id: str | None = None):
     """Returns a psycopg connection with dictionary row formatting for the active profile."""
     with _profile_lock:
         target_pid = profile_id or _active_profile
-        prof = _db_profiles.get(target_pid, _db_profiles["local"])
+        prof = dict(_db_profiles.get(target_pid, _db_profiles["local"]))
+    connect_kwargs: dict[str, Any] = {"row_factory": dict_row}
+    if prof["mode"] == "read_only":
+        connect_kwargs["options"] = "-c default_transaction_read_only=on"
     try:
-        conn = psycopg.connect(prof["url"], row_factory=dict_row)
+        conn = psycopg.connect(prof["url"], **connect_kwargs)
+        if prof["mode"] == "read_only":
+            try:
+                conn.read_only = True
+            except (AttributeError, TypeError):
+                pass
         try:
             conn._arbiter_profile_id = prof["id"]
             conn._arbiter_profile_mode = prof["mode"]
@@ -502,7 +529,8 @@ def get_database_status(conn: psycopg.Connection | Any | None = None) -> dict[st
         groups_n = active_conn.execute("SELECT count(*) AS n FROM wazuh.analysis_groups").fetchone()["n"]
         intel_n = 0
         try:
-            intel_n = active_conn.execute("SELECT count(*) AS n FROM public.ip_intel_cache").fetchone()["n"]
+            with _safe_savepoint(active_conn):
+                intel_n = active_conn.execute("SELECT count(*) AS n FROM public.ip_intel_cache").fetchone()["n"]
         except Exception:
             pass
 
@@ -520,9 +548,10 @@ def get_database_status(conn: psycopg.Connection | Any | None = None) -> dict[st
 
         table_sizes = {}
         try:
-            alerts_size = active_conn.execute("SELECT pg_size_pretty(pg_total_relation_size('wazuh.alerts')) AS sz").fetchone()["sz"]
-            groups_size = active_conn.execute("SELECT pg_size_pretty(pg_total_relation_size('wazuh.analysis_groups')) AS sz").fetchone()["sz"]
-            table_sizes = {"wazuh.alerts": alerts_size, "wazuh.analysis_groups": groups_size}
+            with _safe_savepoint(active_conn):
+                alerts_size = active_conn.execute("SELECT pg_size_pretty(pg_total_relation_size('wazuh.alerts')) AS sz").fetchone()["sz"]
+                groups_size = active_conn.execute("SELECT pg_size_pretty(pg_total_relation_size('wazuh.analysis_groups')) AS sz").fetchone()["sz"]
+                table_sizes = {"wazuh.alerts": alerts_size, "wazuh.analysis_groups": groups_size}
         except Exception:
             table_sizes = {"wazuh.alerts": "N/A (Local SQLite/Memory)", "wazuh.analysis_groups": "N/A"}
 
@@ -586,39 +615,45 @@ def purge_alerts(
         "time_to": str(time_to).strip() if time_to else "",
     }
 
-    clauses: list[str] = []
-    params: list[Any] = []
-    if tenant and tenant != "all":
-        clauses.append("tenant = %s")
-        params.append(tenant)
-    if older_than_days is not None:
-        if older_than_days <= 0 or older_than_days > 36500:
-            raise HTTPException(status_code=400, detail="Parameter older_than_days harus berupa bilangan bulat positif.")
-        from datetime import datetime, timezone, timedelta
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        clauses.append("timestamp < %s")
-        params.append(cutoff)
-    if time_from and str(time_from).strip():
-        clauses.append("timestamp >= %s")
-        params.append(str(time_from).strip())
-    if time_to and str(time_to).strip():
-        clauses.append("timestamp <= %s")
-        params.append(str(time_to).strip())
+    if older_than_days is not None and (older_than_days <= 0 or older_than_days > 36500):
+        raise HTTPException(status_code=400, detail="Parameter older_than_days harus berupa bilangan bulat positif.")
 
-    if not clauses:
-        raise HTTPException(status_code=400, detail="Tentukan minimal satu filter pembersihan (rentang waktu, hari, atau tenant).")
-
-    where_sql = "WHERE " + " AND ".join(clauses)
-    count_sql = f"SELECT count(*) AS n FROM wazuh.alerts {where_sql}"
-    matching = conn.execute(count_sql, params).fetchone()["n"]
+    def _build_where(frozen_cutoff: str | None = None) -> tuple[str, list[Any], str | None]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        cutoff_val: str | None = None
+        if tenant and tenant != "all":
+            clauses.append("tenant = %s")
+            params.append(tenant)
+        if older_than_days is not None:
+            from datetime import datetime, timezone, timedelta
+            cutoff_val = frozen_cutoff or (datetime.now(timezone.utc) - timedelta(days=older_than_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            clauses.append("(timestamp IS NOT NULL AND timestamp <> '' AND timestamp < %s)")
+            params.append(cutoff_val)
+        if time_from and str(time_from).strip():
+            clauses.append("timestamp >= %s")
+            params.append(str(time_from).strip())
+        if time_to and str(time_to).strip():
+            clauses.append("timestamp <= %s")
+            params.append(str(time_to).strip())
+        if not clauses:
+            raise HTTPException(status_code=400, detail="Tentukan minimal satu filter pembersihan (rentang waktu, hari, atau tenant).")
+        return "WHERE " + " AND ".join(clauses), params, cutoff_val
 
     if dry_run:
-        token = create_preview_token("alerts", active["id"], criteria, matching)
+        where_sql, params, cutoff_val = _build_where()
+        matching = conn.execute(f"SELECT count(*) AS n FROM wazuh.alerts {where_sql}", params).fetchone()["n"]
+        extra = {"cutoff": cutoff_val} if cutoff_val else None
+        token = create_preview_token("alerts", active["id"], criteria, matching, extra=extra)
         return {"dry_run": True, "count": matching, "preview_token": token, "profile": active["id"]}
 
-    validate_and_consume_preview_token(preview_token, "alerts", active["id"], criteria)
+    # Validate criteria existence before consuming token, then freeze preview cutoff on execution
+    _build_where()
+    entry = validate_and_consume_preview_token(preview_token, "alerts", active["id"], criteria)
+    frozen_cutoff = (entry.get("extra") or {}).get("cutoff")
+    where_sql, params, _ = _build_where(frozen_cutoff=frozen_cutoff)
     cur = conn.execute(f"DELETE FROM wazuh.alerts {where_sql}", params)
-    actual_deleted = cur.rowcount if (cur and hasattr(cur, "rowcount") and cur.rowcount is not None and cur.rowcount >= 0) else matching
+    actual_deleted = cur.rowcount if (cur and hasattr(cur, "rowcount") and cur.rowcount is not None and cur.rowcount >= 0) else entry.get("count", 0)
     return {"dry_run": False, "deleted": actual_deleted}
 
 
@@ -719,6 +754,7 @@ def init_database() -> None:
             "ALTER TABLE wazuh.alerts ADD COLUMN IF NOT EXISTS rule_notes TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE wazuh.alerts ADD COLUMN IF NOT EXISTS rule_updated_by TEXT",
             "ALTER TABLE wazuh.alerts ADD COLUMN IF NOT EXISTS rule_updated_at TIMESTAMPTZ",
+            "ALTER TABLE wazuh.alerts ADD COLUMN IF NOT EXISTS imported_at TIMESTAMPTZ NOT NULL DEFAULT now()",
         ):
             conn.execute(col_sql)
         # The index depends on columns that older databases only gain above.
@@ -729,6 +765,10 @@ def init_database() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_flag_rule_status "
             "ON wazuh.alerts(flag_color, rule_status, tenant) WHERE flag_color IS NOT NULL"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_imported_at "
+            "ON wazuh.alerts(imported_at DESC)"
         )
         _load_profile_overrides(conn)
 
@@ -746,23 +786,25 @@ def bump_daily_metrics(
     from datetime import datetime, timezone
 
     date_str = metric_date or datetime.now(timezone.utc).date().isoformat()
-    tp_d = 1 if verdict == "tp" else 0
-    fp_d = 1 if verdict == "fp" else 0
-    benign_d = 1 if verdict == "benign" else 0
+    unit_verdict = max(1, int(reviewed_delta or 0))
+    tp_d = unit_verdict if verdict == "tp" else 0
+    fp_d = unit_verdict if verdict == "fp" else 0
+    benign_d = unit_verdict if verdict == "benign" else 0
     try:
-        conn.execute(
-            """INSERT INTO wazuh.daily_metrics_cache(
-                   metric_date, tenant, pulled_count, reviewed_count, tp_count, fp_count, benign_count, updated_at
-               ) VALUES(%s, %s, %s, %s, %s, %s, %s, now())
-               ON CONFLICT(metric_date, tenant) DO UPDATE SET
-                   pulled_count = GREATEST(0, wazuh.daily_metrics_cache.pulled_count + EXCLUDED.pulled_count),
-                   reviewed_count = GREATEST(0, wazuh.daily_metrics_cache.reviewed_count + EXCLUDED.reviewed_count),
-                   tp_count = GREATEST(0, wazuh.daily_metrics_cache.tp_count + EXCLUDED.tp_count),
-                   fp_count = GREATEST(0, wazuh.daily_metrics_cache.fp_count + EXCLUDED.fp_count),
-                   benign_count = GREATEST(0, wazuh.daily_metrics_cache.benign_count + EXCLUDED.benign_count),
-                   updated_at = now()""",
-            (date_str, tenant or "Default", pulled_delta, reviewed_delta, tp_d, fp_d, benign_d),
-        )
+        with _safe_savepoint(conn):
+            conn.execute(
+                """INSERT INTO wazuh.daily_metrics_cache(
+                       metric_date, tenant, pulled_count, reviewed_count, tp_count, fp_count, benign_count, updated_at
+                   ) VALUES(%s, %s, %s, %s, %s, %s, %s, now())
+                   ON CONFLICT(metric_date, tenant) DO UPDATE SET
+                       pulled_count = GREATEST(0, wazuh.daily_metrics_cache.pulled_count + EXCLUDED.pulled_count),
+                       reviewed_count = GREATEST(0, wazuh.daily_metrics_cache.reviewed_count + EXCLUDED.reviewed_count),
+                       tp_count = GREATEST(0, wazuh.daily_metrics_cache.tp_count + EXCLUDED.tp_count),
+                       fp_count = GREATEST(0, wazuh.daily_metrics_cache.fp_count + EXCLUDED.fp_count),
+                       benign_count = GREATEST(0, wazuh.daily_metrics_cache.benign_count + EXCLUDED.benign_count),
+                       updated_at = now()""",
+                (date_str, tenant or "Default", pulled_delta, reviewed_delta, tp_d, fp_d, benign_d),
+            )
     except Exception:
         pass
 
@@ -804,23 +846,27 @@ def purge_raw_alerts(
 
     from datetime import datetime, timedelta, timezone
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(retention_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
     criteria = {"tenant": tenant or "all", "retention_days": int(retention_days)}
 
-    clauses = ["a.timestamp < %s"]
-    params: list[Any] = [cutoff]
-    if tenant and tenant != "all":
-        clauses.append("a.tenant = %s")
-        params.append(tenant)
-
-    where_sql = "WHERE " + " AND ".join(clauses)
-    matching = conn.execute(
-        f"SELECT count(*) AS n FROM wazuh.alerts a {where_sql}",
-        params,
-    ).fetchone()["n"]
+    def _raw_where(cutoff_val: str) -> tuple[str, list[Any]]:
+        clauses = [
+            "(a.timestamp IS NOT NULL AND a.timestamp <> '' AND a.timestamp < %s)",
+            "(a.raw::text NOT IN ('{}', 'null', '') OR a.duplicate_instances::text NOT IN ('[]', 'null', ''))",
+        ]
+        params: list[Any] = [cutoff_val]
+        if tenant and tenant != "all":
+            clauses.append("a.tenant = %s")
+            params.append(tenant)
+        return "WHERE " + " AND ".join(clauses), params
 
     if dry_run:
-        token = create_preview_token("raw_retention", active["id"], criteria, matching)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(retention_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        where_sql, params = _raw_where(cutoff)
+        matching = conn.execute(
+            f"SELECT count(*) AS n FROM wazuh.alerts a {where_sql}",
+            params,
+        ).fetchone()["n"]
+        token = create_preview_token("raw_retention", active["id"], criteria, matching, extra={"cutoff": cutoff})
         return {
             "dry_run": True,
             "count": matching,
@@ -830,7 +876,11 @@ def purge_raw_alerts(
             "profile": active["id"],
         }
 
-    validate_and_consume_preview_token(preview_token, "raw_retention", active["id"], criteria)
+    entry = validate_and_consume_preview_token(preview_token, "raw_retention", active["id"], criteria)
+    cutoff = (entry.get("extra") or {}).get("cutoff") or (
+        datetime.now(timezone.utc) - timedelta(days=int(retention_days))
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    where_sql, params = _raw_where(cutoff)
     conn.execute(
         f"DELETE FROM wazuh.alert_raw WHERE alert_pk IN (SELECT a.id FROM wazuh.alerts a {where_sql})",
         params,
@@ -839,7 +889,7 @@ def purge_raw_alerts(
         f"UPDATE wazuh.alerts a SET raw = '{{}}'::jsonb, duplicate_instances = '[]'::jsonb {where_sql}",
         params,
     )
-    actual_cleaned = cur.rowcount if (cur and hasattr(cur, "rowcount") and cur.rowcount is not None and cur.rowcount >= 0) else matching
+    actual_cleaned = cur.rowcount if (cur and hasattr(cur, "rowcount") and cur.rowcount is not None and cur.rowcount >= 0) else entry.get("count", 0)
     return {"dry_run": False, "cleaned": actual_cleaned, "retention_days": int(retention_days)}
 
 
@@ -855,22 +905,31 @@ def ingest_alert_with_dedup(conn: psycopg.Connection, a: dict[str, Any]) -> tupl
     sig = a.get("log_signature") or ""
     timestamp = a.get("timestamp") or ""
 
-    # Safeguard 1: Exact alert already exists by alert_id or contained in wazuh_ids
-    existing_by_id = conn.execute(
-        """SELECT id FROM wazuh.alerts 
-           WHERE (alert_id = %s OR wazuh_ids @> %s::jsonb) AND tenant = %s 
-           LIMIT 1""",
-        (alert_id, json.dumps([wazuh_id]), tenant),
-    ).fetchone()
-    if existing_by_id:
-        existing_pk = existing_by_id["id"]
-        conn.execute(
-            """UPDATE wazuh.alerts 
-               SET hit_count = hit_count + 1, last_seen = %s 
-               WHERE id = %s""",
-            (timestamp, existing_pk),
-        )
-        return False, True
+    # Safeguard 1: Exact alert already exists by non-empty alert_id or contained in wazuh_ids
+    if alert_id or wazuh_id:
+        id_clauses: list[str] = []
+        id_params: list[Any] = []
+        if alert_id:
+            id_clauses.append("alert_id = %s")
+            id_params.append(alert_id)
+        if wazuh_id:
+            id_clauses.append("wazuh_ids @> %s::jsonb")
+            id_params.append(json.dumps([wazuh_id]))
+        existing_by_id = conn.execute(
+            f"""SELECT id, last_seen FROM wazuh.alerts
+                WHERE ({' OR '.join(id_clauses)}) AND tenant = %s
+                LIMIT 1""",
+            (*id_params, tenant),
+        ).fetchone()
+        if existing_by_id:
+            existing_pk = existing_by_id["id"] if isinstance(existing_by_id, dict) else existing_by_id[0]
+            cur_last = str(existing_by_id.get("last_seen") or "") if isinstance(existing_by_id, dict) else ""
+            if timestamp and (not cur_last or timestamp > cur_last):
+                conn.execute(
+                    "UPDATE wazuh.alerts SET last_seen = %s WHERE id = %s",
+                    (timestamp, existing_pk),
+                )
+            return False, True
 
     # Safeguard 2: Signature deduplication across identical recurring logs
     instance_meta = {
@@ -895,11 +954,23 @@ def ingest_alert_with_dedup(conn: psycopg.Connection, a: dict[str, Any]) -> tupl
             pk = existing_sig["id"]
             current_count = existing_sig["hit_count"] or 1
             existing_w_ids = existing_sig["wazuh_ids"] or []
+            if isinstance(existing_w_ids, str):
+                try:
+                    existing_w_ids = json.loads(existing_w_ids)
+                except ValueError:
+                    existing_w_ids = []
             existing_instances = existing_sig["duplicate_instances"] or []
+            if isinstance(existing_instances, str):
+                try:
+                    existing_instances = json.loads(existing_instances)
+                except ValueError:
+                    existing_instances = []
 
             if wazuh_id and wazuh_id not in existing_w_ids:
                 existing_w_ids.append(wazuh_id)
             existing_instances.append(instance_meta)
+            if len(existing_instances) > 100:
+                existing_instances = existing_instances[-100:]
 
             # Update time bounds
             times = [t for t in (existing_sig["first_seen"], existing_sig["last_seen"], timestamp) if t]
@@ -974,16 +1045,17 @@ def ingest_alert_with_dedup(conn: psycopg.Connection, a: dict[str, Any]) -> tupl
     if inserted_row:
         new_pk = inserted_row["id"] if isinstance(inserted_row, dict) else inserted_row[0]
         try:
-            conn.execute(
-                """INSERT INTO wazuh.alert_raw(alert_pk, raw, duplicate_instances)
-                   VALUES(%s, %s::jsonb, %s::jsonb)
-                   ON CONFLICT(alert_pk) DO UPDATE SET raw = EXCLUDED.raw, duplicate_instances = EXCLUDED.duplicate_instances""",
-                (
-                    new_pk,
-                    json.dumps(a.get("raw") or {}, ensure_ascii=False),
-                    json.dumps(instances, ensure_ascii=False),
-                ),
-            )
+            with _safe_savepoint(conn):
+                conn.execute(
+                    """INSERT INTO wazuh.alert_raw(alert_pk, raw, duplicate_instances)
+                       VALUES(%s, %s::jsonb, %s::jsonb)
+                       ON CONFLICT(alert_pk) DO UPDATE SET raw = EXCLUDED.raw, duplicate_instances = EXCLUDED.duplicate_instances""",
+                    (
+                        new_pk,
+                        json.dumps(a.get("raw") or {}, ensure_ascii=False),
+                        json.dumps(instances, ensure_ascii=False),
+                    ),
+                )
         except Exception:
             pass
         bump_daily_metrics(conn, tenant, pulled_delta=1)

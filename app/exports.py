@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from html import escape
 from typing import Any
 
@@ -25,6 +26,29 @@ from docx.shared import Inches, Pt, RGBColor
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_xml_text(value: Any) -> str:
+    """Strip ASCII control characters prohibited in OOXML documents."""
+    if value is None:
+        return ""
+    return _XML_ILLEGAL_RE.sub("", str(value))
+
+
+def safe_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers (=, +, -, @, tab, CR) on export cells."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    text = str(value)
+    if not text:
+        return text
+    stripped = text.lstrip(" ")
+    if text.startswith(("\t", "\r")) or stripped[:1] in ("=", "+", "@") or (stripped.startswith("-") and stripped != "-"):
+        return f"'{text}"
+    return text
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -155,7 +179,7 @@ def generate_tsv_table(
     headers, keys = _table_columns(columns)
     rows = [[_flat(label) for label in headers]]
     for item in export_rows(alerts):
-        rows.append([_flat(item.get(key)) for key in keys])
+        rows.append([safe_spreadsheet_cell(_flat(item.get(key))) for key in keys])
     output = io.StringIO()
     writer = csv.writer(output, delimiter="\t", lineterminator="\n")
     writer.writerows(rows)
@@ -333,10 +357,10 @@ def generate_docx_landscape_report(
     section.left_margin = Inches(0.5)
     section.right_margin = Inches(0.5)
 
-    title = meta.get("title") or "SOC Security Telemetry & Incident Report"
-    category = meta.get("category") or "Security Incident"
-    severity = meta.get("severity") or "Medium"
-    status = meta.get("status") or "Open"
+    title = _clean_xml_text(meta.get("title") or "SOC Security Telemetry & Incident Report")
+    category = _clean_xml_text(meta.get("category") or "Security Incident")
+    severity = _clean_xml_text(meta.get("severity") or "Medium")
+    status = _clean_xml_text(meta.get("status") or "Open")
 
     title_p = doc.add_paragraph()
     title_run = title_p.add_run(title)
@@ -346,8 +370,8 @@ def generate_docx_landscape_report(
 
     meta_p = doc.add_paragraph()
     meta_p.add_run(f"Kategori: {category}  |  Severity: {severity.upper()}  |  Status: {status.upper()}\n").bold = True
-    first_time = alerts[0].get("timestamp") if alerts else "-"
-    last_time = alerts[-1].get("timestamp") if alerts else "-"
+    first_time = _clean_xml_text(alerts[0].get("timestamp") if alerts else "-")
+    last_time = _clean_xml_text(alerts[-1].get("timestamp") if alerts else "-")
     meta_p.add_run(f"Rentang Waktu: {first_time} s/d {last_time}  |  Total Alert: {len(alerts)}")
 
     doc.add_heading("1. Tabel Kronologi Investigasi", level=2)
@@ -356,7 +380,7 @@ def generate_docx_landscape_report(
     table.style = "Table Grid"
     hdr_cells = table.rows[0].cells
     for i, label in enumerate(headers):
-        hdr_cells[i].text = label
+        hdr_cells[i].text = _clean_xml_text(label)
         p = hdr_cells[i].paragraphs[0]
         p.runs[0].font.bold = True
         p.runs[0].font.size = Pt(7.5)
@@ -365,19 +389,19 @@ def generate_docx_landscape_report(
         row_cells = table.add_row().cells
         for i, key in enumerate(keys):
             value = item.get(key)
-            row_cells[i].text = str(value if value is not None else "")
+            row_cells[i].text = _clean_xml_text(value)
             for p in row_cells[i].paragraphs:
                 for r in p.runs:
                     r.font.size = Pt(6.5)
 
     doc.add_heading("2. Analisis Investigasi", level=2)
-    doc.add_paragraph(meta.get("analysis") or "Aktivitas serangan terekam secara kronologis pada tabel di atas.")
+    doc.add_paragraph(_clean_xml_text(meta.get("analysis") or "Aktivitas serangan terekam secara kronologis pada tabel di atas."))
 
     doc.add_heading("3. Kesimpulan Investigasi (Verdict)", level=2)
-    doc.add_paragraph(meta.get("conclusion") or "True Positive — Terkonfirmasi adanya aktivitas serangan.")
+    doc.add_paragraph(_clean_xml_text(meta.get("conclusion") or "True Positive — Terkonfirmasi adanya aktivitas serangan."))
 
     doc.add_heading("4. Rekomendasi Tindakan", level=2)
-    doc.add_paragraph(meta.get("recommendation") or "1. Blokir IP penyerang pada firewall.\n2. Verifikasi host target.")
+    doc.add_paragraph(_clean_xml_text(meta.get("recommendation") or "1. Blokir IP penyerang pada firewall.\n2. Verifikasi host target."))
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -415,7 +439,10 @@ def generate_xlsx_workbook(
         cell.border = thin_border
 
     for idx, item in enumerate(export_rows(alerts), 1):
-        row_vals = [item.get(key) for key in keys]
+        row_vals = [
+            safe_spreadsheet_cell(_clean_xml_text(item.get(key)) if isinstance(item.get(key), str) else item.get(key))
+            for key in keys
+        ]
         ws.append(row_vals)
         for col_idx in range(1, len(row_vals) + 1):
             cell = ws.cell(row=idx + 1, column=col_idx)

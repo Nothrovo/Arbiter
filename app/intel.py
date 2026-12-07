@@ -9,8 +9,8 @@ import os
 import re
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 try:
     import app.config as _cfg
@@ -29,6 +29,33 @@ logger = logging.getLogger("arbiter.intel")
 GEO_BATCH_URL = "http://ip-api.com/batch?fields=status,message,country,countryCode,isp,as,query"
 VT_MAX_FALLBACK = 4
 SIDECAR_TIMEOUT = 2.0
+_MAX_INTEL_BODY_BYTES = 4 * 1024 * 1024
+_DEFAULT_URLOPEN = urlopen
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Block HTTP 3xx redirects on intel/sidecar requests."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, "Redirect HTTP tidak diizinkan.", headers, fp)
+
+
+_NO_REDIRECT_OPENER = build_opener(ProxyHandler({}), _NoRedirectHandler())
+
+
+def _open_url(req: Request, timeout: float):
+    """Use direct non-redirecting opener unless a unit test patched module urlopen."""
+    if urlopen is not _DEFAULT_URLOPEN:
+        return urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _read_bounded(resp: Any, limit: int = _MAX_INTEL_BODY_BYTES) -> bytes:
+    """Read up to `limit` bytes while remaining compatible with zero-arg test mocks."""
+    try:
+        return resp.read(limit)
+    except TypeError:
+        return resp.read()[:limit]
 
 
 class AbuseIPDBError(RuntimeError):
@@ -96,8 +123,8 @@ def query_abuseipdb(ip: str, api_key: str | None = None) -> dict[str, Any]:
         },
     )
     try:
-        with urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with _open_url(req, timeout=10) as resp:
+            data = json.loads(_read_bounded(resp).decode("utf-8"))
             return data.get("data") or {}
     except HTTPError as exc:
         err_msg = f"HTTP {exc.code}"
@@ -440,7 +467,7 @@ def is_cdn_edge(geo: dict[str, Any] | None) -> bool:
 
 
 def parse_sidecar_candidates(raw_url: str | None = None) -> list[str]:
-    """Parse comma/newline-separated Sidecar base URLs, falling back to INTEL_SIDECAR_URL."""
+    """Parse comma/newline-separated Sidecar HTTP(S) base URLs, falling back to INTEL_SIDECAR_URL."""
     effective = str(raw_url if (raw_url is not None and str(raw_url).strip()) else INTEL_SIDECAR_URL or "").strip()
     if not effective:
         return []
@@ -450,6 +477,15 @@ def parse_sidecar_candidates(raw_url: str | None = None) -> list[str]:
         if not item:
             continue
         cleaned = re.sub(r"/ip-intel/?$", "", item.rstrip("/"), flags=re.IGNORECASE).rstrip("/")
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme.lower() not in {"http", "https"} or not host:
+            continue
+        try:
+            if ipaddress.ip_address(host).is_link_local:
+                continue
+        except ValueError:
+            pass
         if cleaned and cleaned not in candidates:
             candidates.append(cleaned)
     return candidates[:10]
@@ -580,8 +616,8 @@ def probe_sidecar(
             },
         )
         try:
-            with urlopen(req, timeout=timeout) as resp:
-                raw_body = resp.read().decode("utf-8", errors="replace")
+            with _open_url(req, timeout=timeout) as resp:
+                raw_body = _read_bounded(resp).decode("utf-8", errors="replace")
             body = json.loads(raw_body) if raw_body.strip() else {}
             if isinstance(body, dict) and ("cached" in body or body.get("status") == "ok" or "connected" in body):
                 cached = body.get("cached") if isinstance(body.get("cached"), dict) else {}
@@ -613,8 +649,8 @@ def fetch_sidecar_cache(
             headers={"Accept": "application/json", "User-Agent": "Arbiter-SOC/2.0"},
         )
         try:
-            with urlopen(req, timeout=timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            with _open_url(req, timeout=timeout) as resp:
+                body = json.loads(_read_bounded(resp).decode("utf-8", errors="replace") or "{}")
             if isinstance(body, dict) and isinstance(body.get("cached"), dict):
                 merged.update(body["cached"])
         except Exception as exc:
@@ -641,8 +677,8 @@ def query_geo_batch(ips: list[str], timeout: float = 6.0) -> dict[str, dict[str,
             },
         )
         try:
-            with urlopen(req, timeout=timeout) as resp:
-                rows = json.loads(resp.read().decode("utf-8", errors="replace") or "[]")
+            with _open_url(req, timeout=timeout) as resp:
+                rows = json.loads(_read_bounded(resp).decode("utf-8", errors="replace") or "[]")
             if isinstance(rows, list):
                 for ip, row in zip(chunk, rows):
                     if isinstance(row, dict) and row.get("status") == "success":
@@ -671,8 +707,8 @@ def query_virustotal_ip(ip: str, api_key: str | None = None, timeout: float = 8.
         },
     )
     try:
-        with urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        with _open_url(req, timeout=timeout) as resp:
+            body = json.loads(_read_bounded(resp).decode("utf-8", errors="replace") or "{}")
             return body.get("data") or {}
     except HTTPError as exc:
         raise RuntimeError(f"VirusTotal error: HTTP {exc.code}") from exc
@@ -801,7 +837,7 @@ def save_sidecar_intel(
         },
     )
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             return 200 <= int(getattr(resp, "status", 200)) < 300
     except Exception as exc:
         logger.debug("Sidecar writeback failed for %s: %s", ip, exc)

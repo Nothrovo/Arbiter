@@ -1,4 +1,4 @@
-import {json} from '../../api/client.js';
+import {json, copyText} from '../../api/client.js';
 import {esc, errorState, loadingRows, emptyState} from '../../ui/primitives.js';
 import {caseHref, TEXT_FIELDS, validateDraft} from './model.js';
 import {createCaseState, createEvidenceState, loadSelectedEvidence} from './state.js';
@@ -242,12 +242,12 @@ export async function mountWorkspace(ctx, route, {events, active}) {
       if (action === 'copy-evidence-redacted') {
         try {
           const d = await json('/api/sanitize-logs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text}), signal});
-          await navigator.clipboard.writeText(d.sanitized);
+          await copyText(d.sanitized);
           ctx.notify('Versi tersamarkan disalin.', 'info');
         } catch { ctx.notify('Gagal menyalin.', 'error'); }
       } else {
         try {
-          await navigator.clipboard.writeText(text);
+          await copyText(text);
           ctx.notify('Log lengkap bukti disalin.', 'info');
         } catch { ctx.notify('Gagal menyalin.', 'error'); }
       }

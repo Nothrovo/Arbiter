@@ -67,6 +67,7 @@ export function renderBarChart({
 
   // Gather and sort unique secondary keys for global legend by aggregate count desc, key asc
   let secondaryLegend = '';
+  const secColorMap = new Map();
   if (secondaryDistribution) {
     const secKeyCounts = new Map();
     for (const subList of Object.values(secondaryDistribution)) {
@@ -82,6 +83,9 @@ export function renderBarChart({
       if (cDiff !== 0) return cDiff;
       return String(a[0]).localeCompare(String(b[0]));
     });
+    sortedSecEntries.forEach(([k], idx) => {
+      secColorMap.set(k, getColor(k, idx));
+    });
 
     if (sortedSecEntries.length > 0) {
       const hasMoreThan10 = sortedSecEntries.length > 10;
@@ -93,7 +97,7 @@ export function renderBarChart({
       const chips = visibleEntries.map(([k, count], idx) => `
         <span class="legend-chip-wrap" style="display:inline-flex; align-items:center; gap:2px;">
           <button type="button" class="button text-button legend-chip" data-secondary-legend-key="${esc(k)}" style="display:inline-flex; align-items:center; gap:5px; padding:${isLarge ? '4px 9px' : '3px 7px'}; font-size:${isLarge ? '13px' : '12px'}; border-radius:4px;" title="Saring hanya kategori kedua: ${esc(k)} (${count.toLocaleString('id-ID')} ${metricLabel})">
-            <span style="width:10px; height:10px; border-radius:2px; background:${getColor(k, idx)}; flex:none;" aria-hidden="true"></span>
+            <span style="width:10px; height:10px; border-radius:2px; background:${secColorMap.get(k) || getColor(k, idx)}; flex:none;" aria-hidden="true"></span>
             <span class="mono">${esc(k)}</span>
             <span class="muted font-mono" style="font-size:11px; opacity:0.8;">(${count.toLocaleString('id-ID')})</span>
           </button>
@@ -147,7 +151,7 @@ export function renderBarChart({
 
       rects = visibleSubList.map((sub, sIdx) => {
         const segW = Math.max(1, Math.round((sub.count / subTotal) * barW));
-        const subColor = getColor(sub.key, sIdx);
+        const subColor = secColorMap.get(sub.key) || getColor(sub.key, sIdx);
         const subPct = Math.round((sub.count / (r.count || 1)) * 100);
         const rx = `
           <rect x="${curX}" y="${y + 4}" width="${segW}" height="${barHeight}" fill="${subColor}" opacity="0.9"
@@ -175,10 +179,13 @@ export function renderBarChart({
       rects = `<rect x="${labelWidth}" y="${y + 4}" width="${barW}" height="${barHeight}" rx="3" fill="${color}" opacity="0.85" />`;
     }
 
+    const rawKey = String(r.key ?? '');
+    const maxChars = isLarge ? 56 : 46;
+    const displayLabel = rawKey.length > maxChars ? esc(rawKey.slice(0, maxChars - 2) + '…') : keyEsc;
     return `
       <g class="chart-bar-row" data-chart-key="${keyEsc}" tabindex="0" role="button" aria-label="${keyEsc}: ${r.count} ${metricLabel} (${pct}%)">
         <title>${keyEsc}: ${r.count} ${metricLabel} (${pct}%)</title>
-        <text x="${labelWidth - 12}" y="${y + (barHeight / 2) + 5}" text-anchor="end" fill="var(--text)" font-size="${labelFontSize}" font-family="var(--font)">${keyEsc.length > (isLarge ? 56 : 46) ? esc(keyEsc.slice(0, isLarge ? 54 : 44) + '…') : keyEsc}</text>
+        <text x="${labelWidth - 12}" y="${y + (barHeight / 2) + 5}" text-anchor="end" fill="var(--text)" font-size="${labelFontSize}" font-family="var(--font)">${displayLabel}</text>
         ${rects}
         <text x="${labelWidth + barW + 10}" y="${y + (barHeight / 2) + 5}" fill="var(--muted)" font-size="${countFontSize}" font-family="var(--mono)">${r.count} ${metricLabel} (${pct}%)</text>
       </g>
@@ -229,7 +236,9 @@ export function renderDonutChart({items = [], otherCount = 0, otherPercentage = 
     const y4 = cy + rInner * Math.sin(startAngle);
 
     const largeArc = sliceAngle > Math.PI ? 1 : 0;
-    const d = `M ${x1} ${y1} A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${x2} ${y2} L ${x3} ${y3} A ${rInner} ${rInner} 0 ${largeArc} 0 ${x4} ${y4} Z`;
+    const d = sliceAngle >= (2 * Math.PI) - 0.001
+      ? `M ${cx} ${cy - rOuter} A ${rOuter} ${rOuter} 0 1 1 ${cx} ${cy + rOuter} A ${rOuter} ${rOuter} 0 1 1 ${cx} ${cy - rOuter} M ${cx} ${cy - rInner} A ${rInner} ${rInner} 0 1 0 ${cx} ${cy + rInner} A ${rInner} ${rInner} 0 1 0 ${cx} ${cy - rInner} Z`
+      : `M ${x1} ${y1} A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${x2} ${y2} L ${x3} ${y3} A ${rInner} ${rInner} 0 ${largeArc} 0 ${x4} ${y4} Z`;
     const color = getColor(row.key, i);
     const keyEsc = esc(row.key);
 

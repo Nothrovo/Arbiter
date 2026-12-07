@@ -42,7 +42,7 @@ EXCLUSION_FIELDS: dict[str, tuple[str, ...]] = {
         "NULLIF(a.parsed_details->>'status', ''), NULLIF(a.parsed_details->>'http_status', ''), '')",
     ),
     "referer": ("COALESCE(a.parsed_details->>'referer', '')",),
-    "user_agent": ("COALESCE(a.parsed_details->>'ua', '', a.parsed_details->>'user_agent', '')",),
+    "user_agent": ("COALESCE(NULLIF(a.parsed_details->>'ua', ''), NULLIF(a.parsed_details->>'user_agent', ''), '')",),
     "location": ("COALESCE(a.location, '')",),
     "tenant": ("COALESCE(a.tenant, '')",),
     "syscheck_path": (
@@ -101,10 +101,15 @@ _WAZUH_FIELD_ALIASES: dict[str, str] = {
 }
 
 _RULE_ID_RX = re.compile(r"^[0-9a-fA-F-]{8,36}$")
+_PG_INCOMPATIBLE_REGEX_RE = re.compile(r"\(\?P[<=]|\(\?<[=!]|[*+?]\+")
+
+
+def escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return escape_like(value)
 
 
 def glob_to_like(pattern: str) -> str:
@@ -152,6 +157,11 @@ def normalize_exclusion_rule(raw: Any) -> dict[str, Any]:
     if any(ord(char) < 32 for char in pattern):
         raise ValueError("Pola pengecualian tidak boleh memuat karakter kontrol.")
     if match == "regex":
+        if _PG_INCOMPATIBLE_REGEX_RE.search(pattern):
+            raise ValueError(
+                "Regex pengecualian memakai sintaks Python yang tidak didukung PostgreSQL "
+                "(mis. named group (?P<...>), lookbehind (?<=...), atau quantifier ++)."
+            )
         try:
             re.compile(pattern)
         except re.error as exc:

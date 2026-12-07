@@ -138,9 +138,17 @@ export function triageRouteFromStats(query, {facet, facet_value, secondary_facet
 }
 
 export function generateStatsCSV(data) {
+  const safeCell = value => {
+    const text = String(value ?? '');
+    const stripped = text.trimStart();
+    if (/^[\t\r]/.test(text) || /^[=+@]/.test(stripped) || (stripped.startsWith('-') && stripped !== '-')) {
+      return `'${text}`;
+    }
+    return text;
+  };
   const lines = ['Kategori,Jumlah,Persen'];
   for (const it of (data.items || [])) {
-    const key = String(it.key).replace(/"/g, '""');
+    const key = safeCell(it.key).replace(/"/g, '""');
     lines.push(`"${key}",${it.count},${it.displayPercentage ?? it.percentage}`);
   }
   if (data.other_count > 0) {

@@ -375,17 +375,21 @@ export async function mount(ctx) {
     }
   }
 
-  root.innerHTML = loadingRows(4);
-  try {
-    const body = await json('/api/settings', {signal, timeout: 15000});
-    settings = normalizeSettings(body.settings);
-    paint();
-    resumeJob();
-  } catch (error) {
-    if (error.name === 'AbortError') return;
-    root.innerHTML = `<header class="page-header"><div class="page-heading"><h1>Ambil Alert</h1></div></header>${errorState('Pengaturan workspace belum dapat dimuat.')}`;
-    root.querySelector('[data-action=retry]')?.addEventListener('click', () => mount(ctx), {signal});
+  async function load() {
+    root.innerHTML = loadingRows(4);
+    try {
+      const body = await json('/api/settings', {signal, timeout: 15000});
+      settings = normalizeSettings(body.settings);
+      paint();
+      resumeJob();
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      root.innerHTML = `<header class="page-header"><div class="page-heading"><h1>Ambil Alert</h1></div></header>${errorState('Pengaturan workspace belum dapat dimuat.')}`;
+      root.querySelector('[data-action=retry]')?.addEventListener('click', () => load(), {signal});
+    }
   }
+
+  await load();
 
   return () => {
     stopPolling();

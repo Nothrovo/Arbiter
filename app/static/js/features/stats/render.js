@@ -41,7 +41,7 @@ export function renderAppliedFilters(query, data = null) {
             ${totPct ? `(${totPct}% total)` : ''}
           </span>
         ` : ''}
-        <button type="button" class="text-button" id="btn-clear-secondary-drilldown" title="Hapus filter drill-down kedua">${icon('close')}</button>
+        <button type="button" class="text-button" data-stats-action="clear-secondary-drilldown" title="Hapus filter drill-down kedua">${icon('close')}</button>
       </span>
     ` : ''}
   `;
@@ -293,7 +293,7 @@ export function statsResults(data, query, {drilldownAlerts = null, selectedIds =
     }
 
     const selectedSecSet = new Set(selectedSecondaryKeys);
-    const allSecSelected = visibleBreakdown.length > 0 && selectedSecondaryKeys.length === visibleBreakdown.length;
+    const allSecSelected = visibleBreakdown.length > 0 && visibleBreakdown.every(sb => selectedSecSet.has(sb.key));
     const primaryCategoryTotal = data.secondary_breakdown.reduce((acc, sb) => acc + (sb.count || 0), 0) || total || 1;
     const totalSelectedAlerts = visibleBreakdown
       .filter(sb => selectedSecSet.has(sb.key))
@@ -359,7 +359,7 @@ export function statsResults(data, query, {drilldownAlerts = null, selectedIds =
           </div>
           <div class="stats-section-actions">
             ${activeSubCat ? `
-              <button type="button" class="button primary" id="btn-clear-secondary-drilldown">
+              <button type="button" class="button primary" data-stats-action="clear-secondary-drilldown">
                 ${icon('refresh')} Tampilkan Semua Sub-kategori (${data.secondary_breakdown.length})
               </button>
             ` : `

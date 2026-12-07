@@ -20,10 +20,10 @@ const selection=createSelection(routeScope(parseRoute(location.hash).params).key
 let currentRoute, controller, cleanup, guard=null, notifyTimer, healthPending=false, lastHealth=null, routeVersion=0;
 const scrollPositions=new Map();
 let navigationMemory=createNavigationMemory();
-const pageTitles={triage:'Triage',flags:'Flag & Rule Tuning',monitoring:'User Review',audit:'Audit Laporan',stats:'Statistik',incidents:'Insiden',imports:'Impor',reports:'Laporan',realtime:'Realtime',pull:'Ambil Alert','ai-triage':'AI Triage','wazuh-queries':'Rumus Query Wazuh','error-codes':'Kamus Error Code',database:'Database',settings:'Pengaturan'};
+const pageTitles={triage:'Triage',flags:'Flag & Rule Tuning',monitoring:'User Review',audit:'Audit Laporan',stats:'Statistik',incidents:'Insiden',imports:'Impor',reports:'Laporan',realtime:'Realtime',pull:'Ambil Alert','wazuh-queries':'Rumus Query Wazuh','error-codes':'Kamus Error Code',database:'Database',settings:'Pengaturan'};
 const adminOnlyPages=new Set(['database','settings']);
 const roleLabels={admin:'Admin',director:'Director / Lead',analyst:'Analis'};
-let currentUser=null, authChecked=false;
+let currentUser=null, authChecked=false, authPromise=null;
 for(const el of document.querySelectorAll('[data-icon]'))el.innerHTML=icon(el.dataset.icon);
 document.querySelector('#open-navigation').innerHTML=icon('menu');
 document.querySelector('#toggle-sidebar').innerHTML=icon('menu');
@@ -31,7 +31,7 @@ document.querySelector('#realtime-toggle').innerHTML=icon('pulse');
 document.querySelector('#close-navigation').innerHTML=icon('close');
 document.querySelector('#refresh-workspace').innerHTML=icon('refresh');
 document.querySelector('[data-close-dialog]').innerHTML=icon('close');
-for(const button of document.querySelectorAll('[data-close-tenant-scope]'))button.innerHTML=icon('close');
+for(const button of document.querySelectorAll('.icon-button[data-close-tenant-scope]'))button.innerHTML=icon('close');
 
 const themeSwitcher=document.querySelector('#theme-switcher');
 const themeSwitcherDot=document.querySelector('#theme-switcher-dot');
@@ -85,11 +85,16 @@ function canLeave(next){
 }
 const router=createRouter(render,canLeave);
 function applyUserPermissions(){
-  const isAdmin=!currentUser||currentUser.role==='admin';
+  const isAdmin=Boolean(currentUser&&currentUser.role==='admin');
   for(const link of document.querySelectorAll('.nav-link')){
     if(adminOnlyPages.has(link.dataset.page)){
       link.style.display=isAdmin?'':'none';
     }
+  }
+  const rtToggle=document.querySelector('#realtime-toggle');
+  if(rtToggle){
+    rtToggle.hidden=!isAdmin;
+    rtToggle.disabled=!isAdmin;
   }
   const slot=document.querySelector('#user-session-slot');
   if(!slot)return;
@@ -99,10 +104,45 @@ function applyUserPermissions(){
   slot.innerHTML=`<span class="badge ${badgeClass}" title="Masuk sebagai ${esc(currentUser.display_name||currentUser.username)} (${roleLabel})">${esc(currentUser.username)} · ${roleLabel}</span><button class="button" type="button" id="logout-button" aria-label="Keluar sesi">Keluar</button>`;
   slot.querySelector('#logout-button')?.addEventListener('click',async()=>{
     try{await json('/api/auth/logout',{method:'POST'});}catch{/* ignore */}
-    currentUser=null;
-    clearStoredTheme();
+    currentUser=null;authChecked=true;authPromise=null;
+    selection.clear();navigationMemory=createNavigationMemory();scrollPositions.clear();tenantRows=[];
+    clearStoredTheme();applyUserPermissions();
     renderLoginGate();
   });
+}
+function startWorkspaceSync(){
+  if(!currentUser)return;
+  health();tenants();loadWorkspaceSettings();checkPullActivity();checkFlagSummary();
+}
+function ensureAuth(){
+  if(authChecked)return Promise.resolve(currentUser?'ok':'login');
+  if(authPromise)return authPromise;
+  authPromise=(async()=>{
+    try{
+      const me=await json('/api/auth/me',{timeout:10000});
+      if(me&&me.authenticated===true&&me.user){
+        currentUser=me.user;
+        authChecked=true;
+        applyTheme(currentUser.theme||DEFAULT_THEME);
+        applyUserPermissions();
+        startWorkspaceSync();
+        return 'ok';
+      }
+      currentUser=null;
+      authChecked=true;
+      clearStoredTheme();
+      applyUserPermissions();
+      return 'login';
+    }catch{
+      currentUser=null;
+      authChecked=false;
+      applyUserPermissions();
+      return 'error';
+    }finally{
+      authPromise=null;
+    }
+  })();
+  return authPromise;
 }
 function renderLoginGate(){
   controller?.abort();if(typeof cleanup==='function')cleanup();cleanup=null;guard=null;
@@ -143,12 +183,13 @@ function renderLoginGate(){
     try{
       const res=await json('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
       currentUser=res.user;
+      authChecked=true;
       applyTheme(currentUser?.theme||DEFAULT_THEME);
       document.querySelector('.app-shell')?.classList.remove('is-login-gate');
       document.querySelector('#sidebar')?.removeAttribute('hidden');
       document.querySelector('.utility-bar')?.removeAttribute('hidden');
       applyUserPermissions();
-      health();tenants();loadWorkspaceSettings();checkFlagSummary();
+      startWorkspaceSync();
       if(currentRoute)render(currentRoute);else router.start();
     }catch(err){
       if(errEl)errEl.textContent=err.message||'Username atau password salah.';
@@ -158,19 +199,17 @@ function renderLoginGate(){
   });
 }
 async function render(route){
-  if(!authChecked){
-    authChecked=true;
-    try{
-      const me=await json('/api/auth/me',{timeout:10000});
-      if(me&&me.authenticated===false){currentUser=null;clearStoredTheme();currentRoute=route;renderLoginGate();return;}
-      currentUser=me?.user||{username:'admin',display_name:'Administrator',role:'admin',theme:DEFAULT_THEME};
-      applyTheme(currentUser?.theme||DEFAULT_THEME);
-    }catch{
-      currentUser={username:'admin',display_name:'Administrator',role:'admin',theme:getTheme()};
-    }
-    applyUserPermissions();
+  const authState=await ensureAuth();
+  if(authState==='login'||!currentUser){currentRoute=route;renderLoginGate();return;}
+  if(authState==='error'){
+    currentRoute=route;
+    document.querySelector('.app-shell')?.classList.add('is-login-gate');
+    document.querySelector('#sidebar')?.setAttribute('hidden','');
+    document.querySelector('.utility-bar')?.setAttribute('hidden','');
+    main.innerHTML=`<div class="login-card"><h1>Koneksi Sesi Bermasalah</h1>${errorState('Gagal memverifikasi sesi login. Periksa koneksi lalu coba lagi.')}</div>`;
+    main.querySelector('[data-action=retry]')?.addEventListener('click',()=>{authChecked=false;render(route);});
+    return;
   }
-  if(authChecked&&!currentUser){currentRoute=route;renderLoginGate();return;}
   document.querySelector('.app-shell')?.classList.remove('is-login-gate');
   const version=++routeVersion;
   const oldSearch=main.querySelector('#triage-search');
@@ -224,7 +263,7 @@ async function health(force=false){
 }
 async function checkFlagSummary(params=null){
   const badge=document.querySelector('#nav-flag-badge');
-  if(!badge||databaseUnverified)return;
+  if(!badge||databaseUnverified||!currentUser)return;
   const epoch=databaseEpoch;
   try{
     const scope=routeScope(params||(currentRoute?.params||parseRoute(location.hash).params));
@@ -280,7 +319,7 @@ tenantForm.addEventListener('change',event=>{
   else if(event.target.name==='tenant'&&event.target.checked)tenantForm.elements.all.checked=false;
 });
 tenantForm.addEventListener('submit',event=>{
-  event.preventDefault();const all=tenantForm.elements.all.checked;
+  event.preventDefault();if(!currentRoute)return;const all=tenantForm.elements.all.checked;
   const selected=[...tenantOptions.querySelectorAll('input[name="tenant"]:checked')].map(input=>input.value);
   if(!all&&!selected.length){notify('Pilih setidaknya satu tenant atau Semua tenant.','error');return;}
   const p=new URLSearchParams(currentRoute.params);p.delete('tenant');for(const tenant of all?['all']:selected.sort())p.append('tenant',tenant);p.delete('offset');p.delete('alert');p.delete('alert_ids');
@@ -332,6 +371,7 @@ async function loadWorkspaceSettings(){
   catch{/* Settings are optional; header keeps its safe defaults. */}
 }
 realtimeToggle.addEventListener('click',async e=>{
+  if(!currentUser||currentUser.role!=='admin')return;
   const button=e.currentTarget,next=!realtimeState.enabled;
   button.disabled=true;
   try{
@@ -348,7 +388,7 @@ window.addEventListener('arbiter:flags-changed',()=>{checkFlagSummary();});
 const pullActivity=document.querySelector('#pull-activity');
 if(pullActivity)pullActivity.innerHTML=`${icon('upload')}<span class="pull-activity-label">Mengambil alert…</span>`;
 async function checkPullActivity(){
-  if(!pullActivity)return;
+  if(!pullActivity||!currentUser)return;
   try{
     const body=await json('/api/alerts/pull',{timeout:10000});
     const active=(body.jobs||[]).find(job=>job.status==='queued'||job.status==='running');
@@ -364,7 +404,6 @@ sidebar.addEventListener('keydown',e=>{if(e.key==='Escape')closeNav();if(e.key==
 const help=document.querySelector('#help-dialog');document.querySelector('#help-button').addEventListener('click',()=>help.showModal());help.querySelector('[data-close-dialog]').addEventListener('click',()=>help.close());
 document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();main.focus();});
 window.addEventListener('beforeunload',e=>{if(guard&&!guard()){e.preventDefault();e.returnValue='';}});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){health();checkPullActivity();}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){health();if(currentUser)checkPullActivity();}});
 window.addEventListener('online',health);window.addEventListener('offline',health);
-checkFlagSummary();
-router.start();health();tenants();loadWorkspaceSettings();checkPullActivity();setInterval(()=>{health();checkPullActivity();},15000);
+router.start();checkPullActivity();setInterval(()=>{health();checkPullActivity();},15000);

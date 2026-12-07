@@ -94,6 +94,53 @@ class ExportTests(unittest.TestCase):
         rule_ids = [line[12] for line in lines]
         self.assertEqual(rule_ids, ["1002", "31101", "31101", "5710"])
 
+    def test_p2_formula_injection_and_xml_control_char_sanitization(self):
+        from openpyxl import load_workbook
+        from docx import Document
+        from app.exports import safe_spreadsheet_cell
+
+        self.assertEqual(safe_spreadsheet_cell("=CMD|'/C calc'!A0"), "'=CMD|'/C calc'!A0")
+        self.assertEqual(safe_spreadsheet_cell("+1+1"), "'+1+1")
+        self.assertEqual(safe_spreadsheet_cell("-2+3"), "'-2+3")
+        self.assertEqual(safe_spreadsheet_cell("@SUM(1,2)"), "'@SUM(1,2)")
+        self.assertEqual(safe_spreadsheet_cell("-"), "-")
+        self.assertEqual(safe_spreadsheet_cell(42), 42)
+
+        tricky_alerts = [
+            {
+                "id": 9,
+                "timestamp": "2026-10-27T10:00:00Z",
+                "rule_id": "5710",
+                "rule_level": 10,
+                "hit_count": 2,
+                "tenant": "demo",
+                "agent_name": "web\x01-01",
+                "source_ip": "203.0.113.5",
+                "description": "=HYPERLINK(\"http://evil.example\",\"click\")",
+                "full_log": "bad\x00\x0b\x1fpayload\x7f",
+                "parsed_details": {"method": "-", "path": "+cmd", "ua": "@evil\x02"},
+                "data": {},
+                "raw": {},
+            }
+        ]
+        tsv = generate_tsv_table(tricky_alerts)
+        self.assertIn("'=HYPERLINK", tsv)
+        self.assertIn("'+cmd", tsv)
+        self.assertIn("'@evil", tsv)
+
+        xlsx_buf = generate_xlsx_workbook(tricky_alerts)
+        wb = load_workbook(xlsx_buf)
+        ws = wb.active
+        row_values = [cell.value for cell in ws[2]]
+        self.assertIn("'=HYPERLINK(\"http://evil.example\",\"click\")", row_values)
+        self.assertTrue(any("badpayload" in str(v) for v in row_values))
+
+        docx_buf = generate_docx_landscape_report(tricky_alerts, {"title": "Bad\x00Title\x08", "analysis": "Clean\x1fReport"})
+        doc = Document(docx_buf)
+        all_text = "\n".join(p.text for p in doc.paragraphs)
+        self.assertIn("BadTitle", all_text)
+        self.assertIn("CleanReport", all_text)
+
 
 if __name__ == "__main__":
     unittest.main()

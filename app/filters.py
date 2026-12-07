@@ -147,6 +147,8 @@ def normalize_filter(raw: Any) -> dict[str, str]:
     value2 = _clean_value(raw.get("value2", raw.get("value_to", "")), field=field)
     if op in {"range", "gte", "lte"} and kind != "int":
         raise _error(f"Operator '{op}' hanya tersedia untuk field numerik seperti rule.level.")
+    if kind == "int" and op not in {"is", "is_not", "range", "gte", "lte", "present", "missing"}:
+        raise _error(f"Operator '{op}' tidak didukung untuk field numerik {FILTER_FIELDS[field][0]}.")
     if kind == "int":
         bound = []
         for part in (value, value2):
@@ -154,9 +156,12 @@ def normalize_filter(raw: Any) -> dict[str, str]:
                 bound.append("")
                 continue
             try:
-                bound.append(str(int(part)))
+                num = int(part)
             except ValueError as exc:
                 raise _error(f"Nilai '{part}' harus berupa angka untuk {FILTER_FIELDS[field][0]}.") from exc
+            if not -2147483648 <= num <= 2147483647:
+                raise _error(f"Nilai '{part}' di luar batas integer 32-bit untuk {FILTER_FIELDS[field][0]}.")
+            bound.append(str(num))
         value, value2 = bound
     if op in {"is", "is_not", "contains", "not_contains", "glob", "not_glob", "regex", "not_regex", "gte", "lte"} and not value:
         raise _error("Nilai filter tidak boleh kosong.")

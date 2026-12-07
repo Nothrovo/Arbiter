@@ -71,6 +71,43 @@ class ParserUnitTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["full_log"], "bad\x01text\nmore")
 
+    def test_p2_parser_ip_dates_http_status_and_extract_guards(self):
+        import time
+        from app.parser import extract_alerts, first_ip_in, parse_to_datetime, valid_ip
+
+        # Bracketed IPv6 with port preserves brackets before strip
+        self.assertEqual(valid_ip("[2001:db8::1]:8443"), "2001:db8::1")
+        self.assertEqual(valid_ip("[::1]"), "::1")
+
+        # Bool rejected cleanly; Feb 29 leap year syslog parses cleanly even for non-leap reference
+        self.assertIsNone(parse_to_datetime(True))
+        self.assertIsNone(parse_to_datetime(False))
+        feb29_leap = parse_to_datetime("Feb 29 12:00:00", reference="2024-03-01T00:00:00Z")
+        self.assertIsNotNone(feb29_leap)
+        self.assertEqual((feb29_leap.month, feb29_leap.day), (2, 29))
+        feb29_nonleap = parse_to_datetime("Feb 29 12:00:00", reference="2025-03-01T00:00:00Z")
+        self.assertIsNotNone(feb29_nonleap)
+        self.assertEqual((feb29_nonleap.month, feb29_nonleap.day), (2, 28))
+
+        # Embedded HTTP and syslog HTTP status/bytes extraction
+        syslog_http = parse_log_line('Oct 27 10:00:00 web-01 nginx: "GET /admin HTTP/1.1" 403 512', "2026-10-27T10:00:00Z")
+        self.assertEqual(syslog_http["status"], "403")
+        self.assertEqual(syslog_http["bytes"], "512")
+
+        emb_http = parse_log_line('vhost:80 "POST /login HTTP/1.1" 404 128', "2026-10-27T10:00:00Z")
+        self.assertEqual(emb_http["status"], "404")
+        self.assertEqual(emb_http["bytes"], "128")
+
+        # Non-dict _source is skipped instead of returned raw
+        extracted = extract_alerts({"hits": {"hits": [{"_id": "1", "_source": "broken"}, {"_id": "2", "_source": {"full_log": "ok"}}]}})
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["wazuh_id"], "2")
+
+        # Linear IPv6 scanning on pathological colon strings
+        t0 = time.monotonic()
+        self.assertEqual(first_ip_in("1:2:" * 2000 + "tail"), "")
+        self.assertLess(time.monotonic() - t0, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

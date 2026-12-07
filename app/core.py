@@ -17,9 +17,20 @@ from app.parser import (
 from app.wazuh_intel import classify_alert, correlate_alerts
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def normalize_alert(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalizes raw alert data from Wazuh/Elasticsearch into Arbiter's unified model."""
-    raw_dict = dict(raw or {})
+    if not isinstance(raw, dict):
+        raise ValueError("Alert payload must be a JSON object.")
+    raw_dict = dict(raw)
     agent = as_dict(raw_dict.get("agent"))
     agent_labels = as_dict(agent.get("labels"))
     rule = as_dict(raw_dict.get("rule"))
@@ -102,7 +113,7 @@ def normalize_alert(raw: dict[str, Any]) -> dict[str, Any]:
         "agent_name": clean_val(agent.get("name") or agent.get("hostname") or "-"),
         "agent_ip": clean_val(agent.get("ip") or "-"),
         "rule_id": clean_val(rule.get("id") or "-"),
-        "rule_level": int(rule.get("level") or 0) if rule.get("level") is not None else 0,
+        "rule_level": _safe_int(rule.get("level"), 0),
         "description": clean_val(rule.get("description") or vulnerability.get("title") or "Wazuh Alert"),
         "rule_groups": rule.get("groups") or [],
         "decoder": clean_val(as_dict(raw_dict.get("decoder")).get("name") or parsed.get("format") or "-"),
@@ -203,79 +214,3 @@ def suggest_groups(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "alert_ids": unique_ids,
                 })
     return out
-
-
-class LocalAIUnavailable(RuntimeError):
-    """Local inference endpoint failed or returned an unusable response."""
-
-
-def ollama_request(prompt: str, model: str, base_url: str, timeout: float = 12) -> str:
-    """Invokes a loopback or private LAN Ollama endpoint; external cloud hosts are strictly refused."""
-    from urllib.request import Request, urlopen
-    from app.settings import normalize_ollama_base_url
-
-    try:
-        normalized_base = normalize_ollama_base_url(base_url)
-    except ValueError as exc:
-        raise LocalAIUnavailable(str(exc)) from exc
-    body = json.dumps({"model": model, "prompt": prompt, "stream": False, "format": "json"}).encode("utf-8")
-    request = Request(
-        normalized_base.rstrip("/") + "/api/generate",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        raise LocalAIUnavailable(f"Local AI is unavailable: {exc}") from exc
-    text = payload.get("response")
-    if not isinstance(text, str):
-        raise LocalAIUnavailable("Local AI returned no response text.")
-    return text
-
-
-def local_ai_suggest_groups(alerts: list[dict[str, Any]], model: str, base_url: str) -> list[dict[str, Any]]:
-    # Raw JSON and full_logs are strictly excluded; only sanitized structured tuples are sent to loopback.
-    allowed_fields = ("id", "alert_id", "timestamp", "agent_name", "rule_id", "rule_level", "description", "source_ip", "rule_groups", "cve", "mitre_ids")
-    safe_alerts = [{k: a.get(k) for k in allowed_fields} for a in alerts[:150]]
-    prompt = (
-        "Group only alerts that plausibly belong to the same event. Do not infer missing facts. "
-        "Return JSON array items {\"category\":string,\"key\":string,\"alert_ids\":[string,...]}. "
-        "Use only input IDs, and require at least two alerts per group. Input: "
-        + json.dumps(safe_alerts, ensure_ascii=False)
-    )
-    try:
-        value = json.loads(ollama_request(prompt, model, base_url))
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise LocalAIUnavailable("Local AI returned malformed JSON; deterministic rules will be used.") from exc
-    if not isinstance(value, list):
-        raise LocalAIUnavailable("Local AI response must be a JSON array.")
-    allowed_ids = {str(a.get("id") or a.get("alert_id")) for a in alerts[:150]}
-    result = []
-    for item in value:
-        if not isinstance(item, dict) or not isinstance(item.get("alert_ids"), list):
-            continue
-        ids = list(dict.fromkeys(str(x) for x in item["alert_ids"] if str(x) in allowed_ids))
-        if len(ids) >= 2:
-            result.append({
-                "category": str(item.get("category") or "AI suggestion")[:120],
-                "key": str(item.get("key") or "local model suggestion")[:300],
-                "alert_ids": ids,
-            })
-    return result
-
-
-def suggestions_with_fallback(
-    alerts: list[dict[str, Any]],
-    enabled: bool,
-    model: str = "qwen2.5:3b",
-    base_url: str = "http://127.0.0.1:11434",
-) -> tuple[list[dict[str, Any]], str, str | None]:
-    if not enabled:
-        return correlate_alerts(alerts), "local_rules", None
-    try:
-        return local_ai_suggest_groups(alerts, model=model, base_url=base_url), "local_ai", None
-    except Exception as exc:
-        return correlate_alerts(alerts), "local_rules_fallback", str(exc)
