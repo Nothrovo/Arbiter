@@ -20,7 +20,7 @@ const selection=createSelection(routeScope(parseRoute(location.hash).params).key
 let currentRoute, controller, cleanup, guard=null, notifyTimer, healthPending=false, lastHealth=null, routeVersion=0;
 const scrollPositions=new Map();
 let navigationMemory=createNavigationMemory();
-const pageTitles={triage:'Triage',flags:'Flag & Rule Tuning',monitoring:'User Review',audit:'Audit Laporan',stats:'Statistik',incidents:'Insiden',imports:'Impor',reports:'Laporan',realtime:'Realtime',pull:'Ambil Alert','wazuh-queries':'Rumus Query Wazuh','error-codes':'Kamus Error Code',database:'Database',settings:'Pengaturan'};
+const pageTitles={triage:'Triage',flags:'Flag & Rule Tuning',monitoring:'User Review',audit:'Audit Laporan',stats:'Statistik',incidents:'Insiden',imports:'Impor',reports:'Laporan',realtime:'Realtime',pull:'Ambil Alert','wazuh-queries':'Rumus Query Wazuh','error-codes':'Kamus Error Code',database:'Database',settings:'Pengaturan',about:'Tentang Arbiter'};
 const adminOnlyPages=new Set(['database','settings']);
 const roleLabels={admin:'Admin',director:'Director / Lead',analyst:'Analis'};
 let currentUser=null, authChecked=false, authPromise=null;
@@ -30,7 +30,6 @@ document.querySelector('#toggle-sidebar').innerHTML=icon('menu');
 document.querySelector('#realtime-toggle').innerHTML=icon('pulse');
 document.querySelector('#close-navigation').innerHTML=icon('close');
 document.querySelector('#refresh-workspace').innerHTML=icon('refresh');
-document.querySelector('[data-close-dialog]').innerHTML=icon('close');
 for(const button of document.querySelectorAll('.icon-button[data-close-tenant-scope]'))button.innerHTML=icon('close');
 
 const themeSwitcher=document.querySelector('#theme-switcher');
@@ -401,7 +400,6 @@ async function checkPullActivity(){
 }
 
 sidebar.addEventListener('keydown',e=>{if(e.key==='Escape')closeNav();if(e.key==='Tab'&&sidebar.classList.contains('is-open')){const focusable=[...sidebar.querySelectorAll('a,button')].filter(el=>el.getClientRects().length);const first=focusable[0],last=focusable.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
-const help=document.querySelector('#help-dialog');document.querySelector('#help-button').addEventListener('click',()=>help.showModal());help.querySelector('[data-close-dialog]').addEventListener('click',()=>help.close());
 document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();main.focus();});
 window.addEventListener('beforeunload',e=>{if(guard&&!guard()){e.preventDefault();e.returnValue='';}});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){health();if(currentUser)checkPullActivity();}});

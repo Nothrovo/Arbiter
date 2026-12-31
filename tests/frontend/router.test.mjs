@@ -19,6 +19,10 @@ test('hash router preserves query and case identity and identifies unknown desti
   const flagRoute = parseRoute('#/flags?tenant=lab&flag_color=green');
   assert.equal(flagRoute.path, '/flags');
   assert.equal(flagRoute.page, 'flags');
+  const aboutRoute = parseRoute('#/about?tenant=lab');
+  assert.equal(aboutRoute.path, '/about');
+  assert.equal(aboutRoute.page, 'about');
+  assert.equal(aboutRoute.params.get('tenant'), 'lab');
   assert.equal(parseRoute('').path, '/triage');
   assert.equal(parseRoute('#/unknown').page, 'not-found');
   assert.equal(withParams('/triage', new URLSearchParams('tenant=lab')), '#/triage?tenant=lab');

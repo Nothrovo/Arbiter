@@ -10,6 +10,8 @@ test('application loads local modular shell with six real destinations and no CD
   assert.match(html, /id="main-content"/);
   assert.match(html, /aria-live="polite"/);
   assert.match(html, /data-page="flags" href="#\/flags"/);
+  assert.match(html, /data-page="about" href="#\/about"/);
+  assert.doesNotMatch(html, /id="help-button"|id="help-dialog"/);
   for (const file of [
     'app.js',
     'features/triage/view.js',
@@ -20,5 +22,7 @@ test('application loads local modular shell with six real destinations and no CD
     'features/imports/view.js',
     'features/reports/view.js',
     'features/database/view.js',
+    'features/about/model.js',
+    'features/about/view.js',
   ]) assert.ok(existsSync(new URL(`app/static/js/${file}`, root)), file);
 });

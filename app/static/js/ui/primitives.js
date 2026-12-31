@@ -28,6 +28,7 @@ const paths = {
   delete: '<path d="M3 4h10M6 4V2h4v2M5 4v9h6V4"/>',
   fullscreen: '<path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/>',
   alert: '<path d="M8 2 1.5 13.5h13zM8 6.5v3.5M8 12h.01"/>',
+  info: '<circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6M8 4.9h.01"/>',
 };
 export function icon(name) { return `<svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.chevron}</svg>`; }
 export function severity(value) {
