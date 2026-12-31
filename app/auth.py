@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ DEFAULT_THEME = "garnet"
 VALID_THEMES = ("garnet", "dark", "light", "midnight", "ember", "forest", "violet", "contrast")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
 _auth_users_lock = threading.RLock()
+_bootstrap_admin_password: str | None = None
 
 
 def normalize_theme(value: Any) -> str:
@@ -37,9 +39,21 @@ def normalize_theme(value: Any) -> str:
 
 
 def _default_admin_credentials() -> tuple[str, str]:
+    global _bootstrap_admin_password
     user = (os.getenv("ARBITER_ADMIN_USER") or "admin").strip() or "admin"
-    password = os.getenv("ARBITER_ADMIN_PASSWORD") or "arbiter123"
-    return user, password
+    password = os.getenv("ARBITER_ADMIN_PASSWORD")
+    if password:
+        return user, password
+    with _auth_users_lock:
+        if _bootstrap_admin_password is None:
+            _bootstrap_admin_password = secrets.token_urlsafe(18)
+            print(
+                f"[Arbiter] Generated one-time bootstrap admin password for '{user}': "
+                f"{_bootstrap_admin_password} — set ARBITER_ADMIN_PASSWORD or change it immediately.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return user, _bootstrap_admin_password
 
 
 def _hash_password(password: str, salt: str | None = None) -> str:

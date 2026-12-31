@@ -10,7 +10,14 @@ import psycopg
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:
+    ConnectionPool = None  # type: ignore[assignment,misc]
+
 from app.config import DATABASE_URL, REMOTE_DATABASE_URL, ACTIVE_DB_PROFILE
+
+_pools: dict[tuple[str, str, str], Any] = {}
 
 SCHEMA_SQL = """
 CREATE SCHEMA IF NOT EXISTS wazuh;
@@ -141,8 +148,8 @@ CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_timestamp ON wazuh.alerts(ten
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_rule_level ON wazuh.alerts(rule_level);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_agent_name ON wazuh.alerts(agent_name);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_status ON wazuh.alerts((parsed_details->>'status'));
--- Batch dedup lookup by Wazuh id uses jsonb containment/overlap operators.
-CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_wazuh_ids ON wazuh.alerts USING gin (wazuh_ids jsonb_path_ops);
+-- Batch dedup lookup by Wazuh id uses jsonb overlap/containment operators (?| and @>).
+CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_wazuh_ids ON wazuh.alerts USING gin (wazuh_ids);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_alert_id ON wazuh.alerts(tenant, alert_id);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_review_timestamp ON wazuh.alerts(is_reviewed, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_review_timestamp ON wazuh.alerts(tenant, is_reviewed, timestamp DESC);
@@ -462,16 +469,62 @@ def update_profile_url(profile_id: str, new_url: str) -> dict[str, Any]:
         if profile_id not in _db_profiles:
             raise HTTPException(status_code=400, detail=f"Database profile '{profile_id}' not found.")
         _db_profiles[profile_id]["url"] = new_url
+        close_pools()
         persisted = _persist_profile_overrides() if profile_id != "local" else True
         result = get_active_profile()
     result["persisted"] = persisted
     return result
 
 
+def close_pools() -> None:
+    """Close all managed PostgreSQL connection pools cleanly."""
+    with _profile_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        try:
+            pool.close()
+        except Exception:
+            pass
+
+
+def _get_pool(prof: dict[str, Any]):
+    if ConnectionPool is None or not getattr(psycopg, "__file__", None):
+        return None
+    key = (str(prof["id"]), str(prof["url"]), str(prof["mode"]))
+    with _profile_lock:
+        pool = _pools.get(key)
+        if pool is not None:
+            return pool
+        options = "-c statement_timeout=30000"
+        if prof["mode"] == "read_only":
+            options += " -c default_transaction_read_only=on"
+        pool = ConnectionPool(
+            conninfo=prof["url"],
+            min_size=1,
+            max_size=20,
+            timeout=10.0,
+            kwargs={
+                "row_factory": dict_row,
+                "connect_timeout": 5,
+                "options": options,
+            },
+            open=True,
+        )
+        _pools[key] = pool
+        return pool
+
+
 def test_db_connection(url: str | None = None, *, profile_id: str | None = None) -> dict[str, Any]:
     if profile_id is not None and profile_id not in _db_profiles:
         raise HTTPException(status_code=400, detail="Unknown database profile.")
     target_url = url or _db_profiles[profile_id or _active_profile]["url"]
+    if url is not None:
+        from app.settings import _reject_link_local_url
+        try:
+            _reject_link_local_url(target_url)
+        except ValueError as exc:
+            return {"ok": False, "latency_ms": 0.0, "error": str(exc)}
     start_t = time.perf_counter()
     try:
         with psycopg.connect(target_url, connect_timeout=4, row_factory=dict_row) as conn:
@@ -483,12 +536,12 @@ def test_db_connection(url: str | None = None, *, profile_id: str | None = None)
                 "latency_ms": round(elapsed * 1000, 1),
                 "version": ver.split(",")[0] if ver else "PostgreSQL",
             }
-    except Exception as exc:
+    except Exception:
         elapsed = time.perf_counter() - start_t
         return {
             "ok": False,
             "latency_ms": round(elapsed * 1000, 1),
-            "error": str(exc),
+            "error": "Koneksi ke database gagal atau timeout. Periksa host, port, dan kredensial.",
         }
 
 
@@ -497,7 +550,7 @@ def get_db_connection(profile_id: str | None = None):
     with _profile_lock:
         target_pid = profile_id or _active_profile
         prof = dict(_db_profiles.get(target_pid, _db_profiles["local"]))
-    connect_kwargs: dict[str, Any] = {"row_factory": dict_row}
+    connect_kwargs: dict[str, Any] = {"row_factory": dict_row, "connect_timeout": 5}
     if prof["mode"] == "read_only":
         connect_kwargs["options"] = "-c default_transaction_read_only=on"
     try:
@@ -516,7 +569,7 @@ def get_db_connection(profile_id: str | None = None):
     except Exception as exc:
         raise HTTPException(
             status_code=503,
-            detail=f"Database connection error ({prof['name']}): {exc}",
+            detail=f"Database connection error ({prof['name']}). Periksa layanan PostgreSQL.",
         ) from exc
 
 
@@ -719,21 +772,66 @@ def purge_incidents(
 
 @contextmanager
 def get_db() -> Generator[psycopg.Connection, None, None]:
-    conn = get_db_connection()
+    with _profile_lock:
+        prof = dict(_db_profiles.get(_active_profile, _db_profiles["local"]))
+    pool = _get_pool(prof)
+    if pool is None:
+        conn = get_db_connection()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
     try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
+        with pool.connection() as conn:
+            if prof["mode"] == "read_only":
+                try:
+                    conn.read_only = True
+                except (AttributeError, TypeError):
+                    pass
+            try:
+                conn._arbiter_profile_id = prof["id"]
+                conn._arbiter_profile_mode = prof["mode"]
+            except (AttributeError, TypeError):
+                pass
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+    except HTTPException:
         raise
-    finally:
-        conn.close()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database connection error ({prof['name']}). Periksa layanan PostgreSQL.",
+        ) from exc
 
 
 def init_database() -> None:
     """Executes schema migrations and ensures indices exist."""
     with get_db() as conn:
         conn.execute(SCHEMA_SQL)
+        # Upgrade legacy jsonb_path_ops GIN index so ?| overlap queries use the index.
+        try:
+            idx_row = conn.execute(
+                "SELECT pg_get_indexdef(c.oid) AS def "
+                "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'wazuh' AND c.relname = 'idx_wazuh_alerts_wazuh_ids'"
+            ).fetchone()
+            if idx_row and "jsonb_path_ops" in str(idx_row.get("def") or ""):
+                conn.execute("DROP INDEX IF EXISTS wazuh.idx_wazuh_alerts_wazuh_ids")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_wazuh_ids "
+                    "ON wazuh.alerts USING gin (wazuh_ids)"
+                )
+        except Exception:
+            pass
         # Idempotent migration for databases created before the AI triage verdict column.
         conn.execute(
             "ALTER TABLE wazuh.analysis_groups "
@@ -1203,10 +1301,12 @@ def ingest_alerts_batch(conn: psycopg.Connection, alerts: list[dict[str, Any]]) 
         if row is None and wazuh_id:
             row = by_wazuh.get((tenant, wazuh_id))
         if row is not None:
-            row["hit_count"] = (row.get("hit_count") or 1) + 1
-            row["last_seen"] = timestamp
-            if row.get("id") is not None:
-                dirty.add(row["id"])
+            # Exact alert_id / wazuh_id re-pull is idempotent: do not inflate hit_count.
+            existing_last = row.get("last_seen")
+            if timestamp and (not existing_last or str(timestamp) > str(existing_last)):
+                row["last_seen"] = timestamp
+                if row.get("id") is not None:
+                    dirty.add(row["id"])
             deduplicated += 1
             continue
 
@@ -1220,7 +1320,7 @@ def ingest_alerts_batch(conn: psycopg.Connection, alerts: list[dict[str, Any]]) 
                     wazuh_list = [*wazuh_list, wazuh_id]
                 row["wazuh_ids"] = wazuh_list
                 instances = row.get("duplicate_instances") or []
-                row["duplicate_instances"] = [*instances, instance]
+                row["duplicate_instances"] = [*instances, instance][-100:]
                 times = [t for t in (row.get("first_seen"), row.get("last_seen"), timestamp) if t]
                 row["first_seen"] = min(times) if times else timestamp
                 row["last_seen"] = max(times) if times else timestamp
@@ -1276,8 +1376,7 @@ def ingest_alerts_batch(conn: psycopg.Connection, alerts: list[dict[str, Any]]) 
     inserted = 0
     if new_alerts:
         insert_values = [_batch_insert_values(row["alert"], row) for row in new_alerts]
-        conn.executemany(
-            """INSERT INTO wazuh.alerts(
+        insert_sql = """INSERT INTO wazuh.alerts(
                 alert_id, timestamp, tenant, agent_name, agent_ip, rule_id, rule_level,
                 description, rule_groups, decoder, location, source_ip, mitre_ids,
                 cve, data, raw, log_signature, hit_count, first_seen, last_seen,
@@ -1285,15 +1384,21 @@ def ingest_alerts_batch(conn: psycopg.Connection, alerts: list[dict[str, Any]]) 
             ) VALUES(
                 %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb,
                 %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s
-            ) ON CONFLICT(alert_id, timestamp, agent_name, rule_id) DO NOTHING""",
-            insert_values,
-        )
-        inserted = len(insert_values)
-        per_tenant_counts: dict[str, int] = {}
-        for row in new_alerts:
-            t_name = str(row.get("tenant") or "Default")
-            per_tenant_counts[t_name] = per_tenant_counts.get(t_name, 0) + 1
-        for t_name, cnt in per_tenant_counts.items():
-            bump_daily_metrics(conn, t_name, pulled_delta=cnt)
+            ) ON CONFLICT(alert_id, timestamp, agent_name, rule_id) DO NOTHING"""
+        if callable(getattr(conn, "cursor", None)):
+            with conn.cursor() as cur:
+                cur.executemany(insert_sql, insert_values)
+                rc = getattr(cur, "rowcount", None)
+                inserted = rc if isinstance(rc, int) and rc >= 0 else len(insert_values)
+        else:
+            conn.executemany(insert_sql, insert_values)
+            inserted = len(insert_values)
+        if inserted > 0:
+            per_tenant_counts: dict[str, int] = {}
+            for row in new_alerts:
+                t_name = str(row.get("tenant") or "Default")
+                per_tenant_counts[t_name] = per_tenant_counts.get(t_name, 0) + 1
+            for t_name, cnt in per_tenant_counts.items():
+                bump_daily_metrics(conn, t_name, pulled_delta=cnt)
 
     return inserted, deduplicated, 0

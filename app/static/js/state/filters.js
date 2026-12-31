@@ -117,7 +117,7 @@ export function filterBuilderHTML(filters = [], {prefix = 'flt'} = {}) {
       <select class="select" id="${prefix}-op" data-filter-op>${opOptions}</select>
       <label class="sr-only" for="${prefix}-value">Nilai</label>
       <input class="input" id="${prefix}-value" data-filter-value placeholder="Nilai atau pola (* untuk glob)" autocomplete="off" spellcheck="false">
-      <input class="input" id="${prefix}-value2" data-filter-value2 placeholder="Sampai" autocomplete="off" spellcheck="false" hidden>
+      <input class="input" id="${prefix}-value2" data-filter-value2 aria-label="Nilai akhir rentang" placeholder="Sampai" autocomplete="off" spellcheck="false" hidden>
       <button type="button" class="button" data-add-filter>+ Tambah filter</button>
     </div>
     <div class="filter-chip-list" data-filter-chips>${renderFilterChips(filters)}</div>

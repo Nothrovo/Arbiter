@@ -32,12 +32,12 @@ export async function mount(ctx) {
       const test = testResults[p.id];
       const testStatusHTML = test
         ? test.ok && test.ready === false
-          ? `<span class="inline-status error">${icon('close')} Login diterima, tetapi skema belum siap: ${esc(test.schema_error || 'tabel Arbiter tidak ditemukan')}</span>`
+          ? `<span class="inline-status" data-kind="error" role="alert">${icon('close')} Login diterima, tetapi skema belum siap: ${esc(test.schema_error || 'tabel Arbiter tidak ditemukan')}</span>`
           : test.ok
-          ? `<span class="inline-status success">${icon('check')} Terhubung (${test.latency_ms} ms · ${esc(test.version || 'PostgreSQL')})</span>`
-          : `<span class="inline-status error">${icon('close')} Gagal: ${esc(test.error || 'Timeout')}</span>`
+          ? `<span class="inline-status" data-kind="success" role="status">${icon('check')} Terhubung (${test.latency_ms} ms · ${esc(test.version || 'PostgreSQL')})</span>`
+          : `<span class="inline-status" data-kind="error" role="alert">${icon('close')} Gagal: ${esc(test.error || 'Timeout')}</span>`
         : isCurrent && degraded
-          ? `<span class="inline-status error">${icon('close')} Gagal: ${esc(health.error || 'Database aktif tidak dapat dihubungi.')}</span>`
+          ? `<span class="inline-status" data-kind="error" role="alert">${icon('close')} Gagal: ${esc(health.error || 'Database aktif tidak dapat dihubungi.')}</span>`
           : '';
 
       const editURLHTML = p.id === 'remote'
@@ -109,7 +109,7 @@ export async function mount(ctx) {
       <section class="form-section" style="margin-top:24px;">
         <h2 class="section-heading">Ringkasan Kapasitas Telemetri</h2>
         <p class="muted">Statistik telemetri pada database yang sedang aktif (<strong>${esc(active_profile?.name || 'Lokal')}</strong>).</p>
-        ${degraded ? `<p class="inline-status error" style="margin-top:8px;">${icon('close')} Statistik tidak tersedia karena database aktif tidak dapat dihubungi.</p>` : `<div class="detail-grid" style="margin-top:16px;">
+        ${degraded ? `<p class="inline-status" data-kind="error" role="alert" style="margin-top:8px;">${icon('close')} Statistik tidak tersedia karena database aktif tidak dapat dihubungi.</p>` : `<dl class="detail-grid" style="margin-top:16px;">
           <div class="key-value">
             <dt>Total Alert Wazuh</dt>
             <dd class="num" style="font-size:24px; font-weight:600;">${Number(stats.alerts || 0).toLocaleString('id-ID')}</dd>
@@ -130,7 +130,7 @@ export async function mount(ctx) {
             <dd style="font-size:15px; font-weight:500;">${esc(summarizeTelemetryRange(stats.earliest_telemetry, stats.latest_telemetry))}</dd>
             <dd class="meta">Berdasarkan timestamp bukti alert</dd>
           </div>
-        </div>`}
+        </dl>`}
       </section>
 
       ${tenants.length ? `

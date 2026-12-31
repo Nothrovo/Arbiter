@@ -33,9 +33,9 @@ test('shell exposes a desktop sidebar toggle wired to collapse state', () => {
   assert.match(html, /id="toggle-sidebar"[^>]*aria-controls="sidebar"[^>]*aria-expanded="true"/);
   assert.match(html, /id="toggle-sidebar"[^>]*aria-label="Sembunyikan navigasi"/);
   const css = readFileSync(new URL('app/static/styles/shell.css', root), 'utf8');
-  assert.match(css, /@media\(min-width:1100px\)\{[^}]*\.sidebar-toggle\{display:inline-flex\}/);
-  assert.match(css, /\.app-shell\.is-sidebar-collapsed\{grid-template-columns:minmax\(0,1fr\)\}/);
-  assert.match(css, /\.app-shell\.is-sidebar-collapsed \.sidebar\{display:none\}/);
+  assert.match(css, /@media\s*\(\s*min-width:\s*1100px\s*\)\s*\{[^}]*\.sidebar-toggle\s*\{\s*display:\s*inline-flex;?\s*\}/);
+  assert.match(css, /\.app-shell\.is-sidebar-collapsed\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);?\s*\}/);
+  assert.match(css, /\.app-shell\.is-sidebar-collapsed\s+\.sidebar\s*\{\s*display:\s*none;?\s*\}/);
   const app = readFileSync(new URL('app/static/js/app.js', root), 'utf8');
   assert.match(app, /toggleSidebarState\(sidebarState\)/);
   assert.match(app, /is-sidebar-collapsed/);

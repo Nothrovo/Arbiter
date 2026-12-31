@@ -6,14 +6,14 @@ const SIGNAL_COLORS = {
   medium: 'var(--warning)',
   low: 'var(--info)',
   default: 'var(--control)',
-  accent1: '#7aa2f7',
-  accent2: '#bb9af7',
-  accent3: '#7dcfff',
-  accent4: '#e0af68',
-  accent5: '#9ece6a',
-  accent6: '#f7768e',
-  accent7: '#2ac3de',
-  accent8: '#b4f9f8',
+  accent1: 'var(--chart-1)',
+  accent2: 'var(--chart-2)',
+  accent3: 'var(--chart-3)',
+  accent4: 'var(--chart-4)',
+  accent5: 'var(--chart-5)',
+  accent6: 'var(--chart-6)',
+  accent7: 'var(--chart-7)',
+  accent8: 'var(--chart-8)',
   other: 'var(--muted)',
 };
 
@@ -112,7 +112,7 @@ export function renderBarChart({
       ` : '';
 
       secondaryLegend = `
-        <div class="chart-secondary-legend" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:14px; font-size:${isLarge ? '13px' : '12px'}; padding:${isLarge ? '10px 16px' : '8px 12px'}; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:var(--radius-sm, 6px);">
+        <div class="chart-secondary-legend" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:14px; font-size:${isLarge ? '13px' : '12px'}; padding:${isLarge ? '10px 16px' : '8px 12px'}; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-control);">
           <span class="meta font-medium" style="margin-right:4px;">${hasMoreThan10 && !isExpanded ? `Top 10 ${esc(secondaryLabel || 'Pivot Kedua')}:` : `Pecahan ${esc(secondaryLabel || 'Pivot Kedua')} (${sortedSecEntries.length}):`}</span>
           ${chips}
           ${toggleBtn}
@@ -133,7 +133,7 @@ export function renderBarChart({
       let curX = labelWidth;
       const subTotal = subList.reduce((acc, s) => acc + (s.count || 0), 0) || r.count || 1;
 
-      const sortedSubList = [...subList].sort((a, b) => {
+      const sortedSubList = subList.toSorted((a, b) => {
         const cDiff = (b.count || 0) - (a.count || 0);
         if (cDiff !== 0) return cDiff;
         return String(a.key || '').localeCompare(String(b.key || ''));

@@ -53,6 +53,8 @@ export function applyTheme(name, {persist = true, emit = true} = {}) {
   const theme = normalizeTheme(name);
   if (typeof document !== 'undefined' && document.documentElement) {
     document.documentElement.setAttribute('data-theme', theme);
+    const metaScheme = document.querySelector?.('meta[name="color-scheme"]');
+    if (metaScheme) metaScheme.content = theme === 'light' ? 'light' : 'dark';
   }
   if (persist) {
     try {

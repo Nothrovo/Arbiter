@@ -73,7 +73,7 @@ export async function mount(ctx) {
       <div class="realtime-grid">
         <section class="form-section realtime-card">
           <h2 class="section-heading">Status monitor</h2>
-          <div class="detail-grid">
+          <dl class="detail-grid">
             <div class="key-value">
               <dt>Status</dt>
               <dd><span class="badge ${realtime.enabled ? 'success' : 'neutral'}"><span class="status-dot"></span>${realtime.enabled ? 'Aktif' : 'Nonaktif'}</span></dd>
@@ -131,7 +131,7 @@ export async function mount(ctx) {
               <dd class="mono" style="font-size:13px; overflow-wrap:anywhere;">${esc(wazuh.indexer_url || 'Belum diatur')}</dd>
               <dd class="meta">${wazuh.password_set ? 'Kredensial tersimpan terenkripsi' : 'Belum ada password tersimpan'}</dd>
             </div>
-          </div>
+          </dl>
           <div class="settings-actions">
             <button class="button" data-action="toggle" type="button" ${configured ? '' : 'disabled'}>${realtime.enabled ? 'Matikan monitor' : 'Aktifkan monitor'}</button>
           </div>

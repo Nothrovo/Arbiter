@@ -18,8 +18,8 @@ export function importPage() {
         <div class="page-actions"><button type="button" class="button" data-action="reset">Kosongkan input</button><button type="submit" class="button primary" id="import-submit">Impor alert</button></div>
         <p id="import-status" class="inline-status" aria-live="polite"></p>
       </form>
-    </section></div>
-    <section id="import-result" class="panel stack" aria-live="polite" tabindex="-1" hidden></section>`;
+    </section>
+    <section id="import-result" class="panel stack" aria-live="polite" tabindex="-1" hidden></section></div>`;
 }
 
 export function importResult(result, scope = 'all') {

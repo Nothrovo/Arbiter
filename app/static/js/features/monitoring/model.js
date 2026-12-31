@@ -13,7 +13,7 @@ export function renderReviewActivity(data) {
   const days = Array.isArray(data.days) ? data.days : [];
   const max = Math.max(1, ...days.map(day => Number(day.count) || 0));
   const today = days[0]?.date || '';
-  const bars = days.slice().reverse().map(day => {
+  const bars = days.toReversed().map(day => {
     const count = Number(day.count) || 0;
     const height = count ? Math.max(8, Math.round(count / max * 100)) : 2;
     const label = day.date === today ? 'Hari ini' : day.date.slice(8, 10) + '/' + day.date.slice(5, 7);
@@ -112,28 +112,28 @@ export function renderMonitoringDashboard(data, query, {includeAudit = true} = {
         </div>
         <span class="meta">Diperbarui ${esc(formatTime(data?.checked_at))}</span>
       </div>
-      <div class="detail-grid" style="margin-top:16px;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:16px;">
-        <div class="key-value" style="padding:16px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+      <dl class="detail-grid" style="margin-top:16px;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:16px;">
+        <div class="key-value" style="padding:16px;border:1px solid var(--border);border-radius:var(--radius-control);">
           <dt>Total Pull Hari Ini</dt>
           <dd class="num" style="font-size:26px;font-weight:600;margin-top:4px;">${num(metrics.total_pull_today)}</dd>
           <dd class="meta">Alert masuk hari ini (rule.level ≥ 7)</dd>
         </div>
-        <div class="key-value" style="padding:16px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+        <div class="key-value" style="padding:16px;border:1px solid var(--border);border-radius:var(--radius-control);">
           <dt>Outstanding Backlog</dt>
           <dd class="num" style="font-size:26px;font-weight:600;margin-top:4px;color:var(--warning, inherit);">${num(metrics.outstanding_backlog)}</dd>
           <dd class="meta">Belum ditinjau dari hari sebelumnya · Total antrean: <a href="${esc(triageLink({review_status: 'unreviewed'}))}">${num(metrics.total_unreviewed)}</a></dd>
         </div>
-        <div class="key-value" style="padding:16px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+        <div class="key-value" style="padding:16px;border:1px solid var(--border);border-radius:var(--radius-control);">
           <dt>Global Review Count</dt>
           <dd class="num" style="font-size:26px;font-weight:600;margin-top:4px;">${num(metrics.global_review_count)}</dd>
           <dd class="meta" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;"><span class="badge flag-green">Hijau ${num(flags.green)}</span><span class="badge flag-yellow">Kuning ${num(flags.yellow)}</span><span class="badge flag-red">Merah ${num(flags.red)}</span></dd>
         </div>
-        <div class="key-value" style="padding:16px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+        <div class="key-value" style="padding:16px;border:1px solid var(--border);border-radius:var(--radius-control);">
           <dt>Klaim Aktif Saat Ini</dt>
           <dd class="num" style="font-size:26px;font-weight:600;margin-top:4px;">${num(metrics.active_claims)}</dd>
           <dd class="meta">Atomic lock aktif (auto-release 30 menit)</dd>
         </div>
-      </div>
+      </dl>
     </section>
 
     <section class="form-section" style="margin-top:24px;" aria-label="Leaderboard Analis">

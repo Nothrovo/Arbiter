@@ -4,15 +4,18 @@
    re-themes without touching component CSS. */
 
 /* ── Garnet (Default) ── */
+:root:not([data-theme]),
 html[data-theme="garnet"]{
   color-scheme:dark;
   --ground:#330511;--surface:#440817;--raised:#580c1f;--hover:#6b0f26;
-  --text:#FBE6E8;--muted:#E8939C;--border:#7A1027;--control:#B8283F;
+  --text:#FBE6E8;--muted:#E8939C;--border:#7A1027;--control:#d94860;
   --inverse:#330511;
-  --critical:#ff8a7a;--critical-bg:#521218;
+  --critical:#ff9a8d;--critical-bg:#521218;
   --warning:#f4cf72;--warning-bg:#4a3210;
   --success:#8de4b3;--success-bg:#133627;
   --info:#93c8ff;--info-bg:#152c4a;
+  --chart-1:#8cb4ff;--chart-2:#d2b4ff;--chart-3:#7cd8f5;--chart-4:#f4cf72;
+  --chart-5:#8de4b3;--chart-6:#ff9a8d;--chart-7:#65d6c9;--chart-8:#f2b6d9;
   --scrim:rgb(20 2 7 / .72);--float-shadow:0 12px 32px rgb(16 1 5 / .55);
 }
 :root:not([data-theme]) .button.primary,
@@ -27,7 +30,7 @@ html[data-theme="garnet"] .button.primary{
 }
 :root:not([data-theme]) .nav-link[aria-current=page],
 html[data-theme="garnet"] .nav-link[aria-current=page]{
-  background:var(--raised);box-shadow:inset 3px 0 0 #B8283F;
+  background:var(--raised);box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--control) 50%, transparent);
 }
 :root:not([data-theme]) .sidebar,
 html[data-theme="garnet"] .sidebar{
@@ -50,13 +53,15 @@ html[data-theme="dark"]{
 /* ── Terang ── */
 html[data-theme="light"]{
   color-scheme:light;
-  --ground:#f4f4f5;--surface:#ffffff;--raised:#ffffff;--hover:#ececec;
-  --text:#18181b;--muted:#52525b;--border:#d4d4d8;--control:#71717a;
+  --ground:#f4f4f5;--surface:#ffffff;--raised:#eceef1;--hover:#e4e6ea;
+  --text:#18181b;--muted:#52525b;--border:#d4d4d8;--control:#62626b;
   --inverse:#ffffff;
-  --critical:#dc2626;--critical-bg:#fee2e2;
-  --warning:#b45309;--warning-bg:#fef3c7;
-  --success:#15803d;--success-bg:#dcfce7;
-  --info:#2563eb;--info-bg:#dbeafe;
+  --critical:#b91c1c;--critical-bg:#fee2e2;
+  --warning:#92400e;--warning-bg:#fef3c7;
+  --success:#166534;--success-bg:#dcfce7;
+  --info:#1d4ed8;--info-bg:#dbeafe;
+  --chart-1:#1d4ed8;--chart-2:#6d28d9;--chart-3:#0e7490;--chart-4:#b45309;
+  --chart-5:#15803d;--chart-6:#be123c;--chart-7:#0f766e;--chart-8:#4338ca;
   --scrim:rgb(0 0 0 / .4);--float-shadow:0 12px 32px rgb(0 0 0 / .18);
 }
 
@@ -122,6 +127,8 @@ html[data-theme="contrast"]{
   --warning:#ffe066;--warning-bg:#1a1400;
   --success:#6bff9e;--success-bg:#001a08;
   --info:#6bc5ff;--info-bg:#00121a;
+  --chart-1:#6bc5ff;--chart-2:#d8b4fe;--chart-3:#5eead4;--chart-4:#ffe066;
+  --chart-5:#6bff9e;--chart-6:#ff6b6b;--chart-7:#7dd3fc;--chart-8:#f9a8d4;
   --scrim:rgb(0 0 0 / .85);--float-shadow:0 12px 32px rgb(0 0 0 / .7);
 }
 

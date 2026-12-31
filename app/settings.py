@@ -13,6 +13,7 @@ import gzip
 import ipaddress
 import json
 import re
+import socket
 import ssl
 import urllib.error
 import urllib.parse
@@ -67,9 +68,24 @@ _URL = re.compile(r"^https?://[^\s]+$", re.IGNORECASE)
 _LOCAL_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home", ".lab", ".corp", ".intranet", ".localdomain")
 
 
+def _is_dotless_numeric_host(host: str) -> bool:
+    """Detect obfuscated integer/hex IPv4 forms such as 2852039166 or 0xa9fea9fe."""
+    if not host or "." in host or ":" in host:
+        return False
+    if host.isdigit():
+        return True
+    if host.startswith("0x"):
+        try:
+            int(host, 16)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
 def _is_local_or_lan_host(host: str) -> bool:
     clean = (host or "").strip().lower()
-    if not clean:
+    if not clean or _is_dotless_numeric_host(clean):
         return False
     if clean in {"localhost", "127.0.0.1", "::1"}:
         return True
@@ -84,21 +100,34 @@ def _is_local_or_lan_host(host: str) -> bool:
             or (isinstance(ip, ipaddress.IPv4Address) and ip in cgnat)
         )
     except ValueError:
-        # Hostname: allow single-label internal hostnames (e.g. Docker service `host.docker.internal`) or local LAN suffixes
+        # Hostname: allow single-label internal hostnames (e.g. Docker service) or local LAN suffixes
         return "." not in clean or clean.endswith(_LOCAL_HOST_SUFFIXES)
 
 
 def _reject_link_local_url(url: str) -> None:
-    """Reject link-local / Cloud IMDS addresses such as 169.254.169.254."""
+    """Reject link-local / Cloud IMDS addresses including DNS aliases and decimal/hex IPv4."""
     parsed = urllib.parse.urlparse(str(url or "").strip())
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return
+    if _is_dotless_numeric_host(host):
+        raise ValueError("Alamat link-local / IMDS atau IP numerik tanpa titik tidak diizinkan.")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return
+        for info in infos:
+            try:
+                resolved = ipaddress.ip_address(info[4][0])
+            except (IndexError, ValueError):
+                continue
+            if resolved.is_link_local or resolved.is_multicast or resolved.is_unspecified:
+                raise ValueError("Alamat link-local / IMDS tidak diizinkan.")
         return
-    if ip.is_link_local:
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         raise ValueError("Alamat link-local / IMDS tidak diizinkan.")
 
 

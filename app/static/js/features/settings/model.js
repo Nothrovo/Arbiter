@@ -102,7 +102,7 @@ export function exclusionRuleStats(settings) {
   return {total, active, inert: total - active};
 }
 
-const clone = value => JSON.parse(JSON.stringify(value));
+const clone = value => structuredClone(value);
 
 export function normalizeSettings(value) {
   const base = clone(DEFAULT_SETTINGS);

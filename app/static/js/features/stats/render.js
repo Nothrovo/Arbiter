@@ -29,7 +29,7 @@ export function renderAppliedFilters(query, data = null) {
             ${(parentTotal || filteredCount || 0).toLocaleString('id-ID')} ${metricLabel} · ${primPct}% dari workspace
           </span>
         ` : (parentTotal ? `<span class="meta font-medium">(${parentTotal.toLocaleString('id-ID')} ${metricLabel} total)</span>` : '')}
-        <button type="button" class="text-button" id="btn-clear-drilldown" title="Hapus filter drill-down utama">${icon('close')}</button>
+        <button type="button" class="text-button" id="btn-clear-drilldown" aria-label="Hapus filter drill-down utama" title="Hapus filter drill-down utama">${icon('close')}</button>
       </span>
     ` : ''}
     ${query.secondary_facet && query.secondary_facet_value ? `
@@ -41,7 +41,7 @@ export function renderAppliedFilters(query, data = null) {
             ${totPct ? `(${totPct}% total)` : ''}
           </span>
         ` : ''}
-        <button type="button" class="text-button" data-stats-action="clear-secondary-drilldown" title="Hapus filter drill-down kedua">${icon('close')}</button>
+        <button type="button" class="text-button" data-stats-action="clear-secondary-drilldown" aria-label="Hapus filter drill-down kedua" title="Hapus filter drill-down kedua">${icon('close')}</button>
       </span>
     ` : ''}
   `;
@@ -97,8 +97,8 @@ export function statsPage(query) {
           <select class="select" id="stats-time" name="time_preset">${timePresets}</select>
         </div>
         <div class="field stats-field-auto">
-          <label for="stats-metric-segmented">Metrik hitungan</label>
-          <div class="segmented stats-segmented" id="stats-metric-segmented">
+          <span id="stats-metric-label">Metrik hitungan</span>
+          <div class="segmented stats-segmented" id="stats-metric-segmented" role="group" aria-labelledby="stats-metric-label">
             ${METRIC_OPTIONS.map(([val, lbl]) => `<button type="button" class="btn-seg ${query.metric === val ? 'active' : ''}" data-metric="${val}" aria-pressed="${query.metric === val}">${esc(lbl)}</button>`).join('')}
           </div>
         </div>
@@ -124,7 +124,7 @@ export function statsPage(query) {
               <option value="preset-top-ips-7d">Top IP Sumber 7 Hari</option>
               <option value="preset-http-status">Distribusi HTTP Status</option>
             </select>
-            <button class="button icon-button" type="button" id="btn-save-preset" title="Simpan konfigurasi tampilan saat ini">${icon('plus')}</button>
+            <button class="button icon-button" type="button" id="btn-save-preset" aria-label="Simpan konfigurasi tampilan saat ini" title="Simpan konfigurasi tampilan saat ini">${icon('plus')}</button>
           </div>
         </div>
       </div>
@@ -157,14 +157,14 @@ export function statsPage(query) {
 
     <div class="stats-chart-toolbar">
       <div class="field stats-field-auto">
-        <label for="stats-chart-segmented">Tipe visualisasi</label>
-        <div class="segmented stats-segmented" id="stats-chart-segmented">
+        <span id="stats-chart-label">Tipe visualisasi</span>
+        <div class="segmented stats-segmented" id="stats-chart-segmented" role="group" aria-labelledby="stats-chart-label">
           ${CHART_OPTIONS.map(([val, lbl]) => `<button type="button" class="btn-seg ${query.chart === val ? 'active' : ''}" data-chart="${val}" aria-pressed="${query.chart === val}">${esc(lbl)}</button>`).join('')}
         </div>
       </div>
       <div class="field stats-field-auto stats-scale-control">
-        <label for="stats-scale-segmented">Ukuran grafik</label>
-        <div class="segmented stats-segmented" id="stats-scale-segmented">
+        <span id="stats-scale-label">Ukuran grafik</span>
+        <div class="segmented stats-segmented" id="stats-scale-segmented" role="group" aria-labelledby="stats-scale-label">
           <button type="button" class="btn-seg ${query.chart_scale !== 'large' ? 'active' : ''}" data-chart-scale="normal" aria-pressed="${query.chart_scale !== 'large'}" title="Ukuran standar seimbang">
             Standar
           </button>
@@ -178,7 +178,7 @@ export function statsPage(query) {
       <div id="stats-results"></div>
     </div>
 
-    <dialog class="app-dialog" id="stats-batch-incident-dialog" aria-labelledby="stats-batch-incident-title">
+    <dialog class="app-dialog" id="stats-batch-incident-dialog" closedby="any" aria-labelledby="stats-batch-incident-title">
       <div class="dialog-header">
         <h2 id="stats-batch-incident-title">Masukkan Bukti ke Insiden</h2>
         <button class="button icon-button" data-close-stats-batch-incident aria-label="Tutup dialog">${icon('close')}</button>
@@ -271,7 +271,7 @@ export function statsResults(data, query, {drilldownAlerts = null, selectedIds =
     const secLabel = data.secondary_pivot ? (PIVOT_OPTIONS.find(([k]) => k === data.secondary_pivot)?.[1] || data.secondary_pivot) : 'Pivot Kedua';
     const activeSubCat = query.secondary_facet_value;
 
-    let sortedBreakdown = [...(data.secondary_breakdown || [])].sort((a, b) => {
+    let sortedBreakdown = (data.secondary_breakdown || []).toSorted((a, b) => {
       const cDiff = (b.count || 0) - (a.count || 0);
       if (cDiff !== 0) return cDiff;
       return String(a.key || '').localeCompare(String(b.key || ''));
@@ -535,7 +535,7 @@ export function statsResults(data, query, {drilldownAlerts = null, selectedIds =
   }
 
   return `
-    <div class="metric-strip">
+    <dl class="metric-strip">
       <div>
         <dt>Total ${metricLabel}</dt>
         <dd>
@@ -570,7 +570,7 @@ export function statsResults(data, query, {drilldownAlerts = null, selectedIds =
           <dd class="metric-proportion">${data.secondary_percentage_of_parent}% <span class="meta metric-unit">(${total.toLocaleString('id-ID')} dari ${data.parent_total?.toLocaleString('id-ID') || 0} ${metricLabel})</span></dd>
         </div>
       ` : ''}
-    </div>
+    </dl>
 
     ${query.chart !== 'table' ? `
       <section class="panel chart-container" id="stats-chart-wrapper" tabindex="0" aria-label="Grafik statistik; gulir horizontal pada layar kecil">

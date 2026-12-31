@@ -256,7 +256,7 @@ export function renderFlagsPage(query, data = null, state = {}) {
       ? Number(stat.total || 0).toLocaleString('id-ID')
       : `${Number(stat.pending || 0).toLocaleString('id-ID')} pending / ${Number(stat.total || 0).toLocaleString('id-ID')}`;
     const selected = query.flag_color === tab.key;
-    return `<button type="button" class="flag-tab" role="tab" data-flag-tab="${tab.key}" aria-selected="${selected}" title="${esc(tab.description)}">
+    return `<button type="button" class="flag-tab" role="tab" id="flag-tab-${tab.key}" aria-controls="flag-groups-region" data-flag-tab="${tab.key}" aria-selected="${selected}" tabindex="${selected ? '0' : '-1'}" title="${esc(tab.description)}">
       ${icon('flag')}
       <span>${esc(tab.label)} · ${esc(tab.title)}</span>
       <span class="flag-tab-count num">${esc(countLabel)}</span>
@@ -359,14 +359,16 @@ export function renderFlagsPage(query, data = null, state = {}) {
       </div>
       <div class="field search-field">
         <label for="flag-search">Cari di dalam Flag</label>
-        ${icon('search')}
-        <input class="input" id="flag-search" type="search" value="${esc(query.q)}" placeholder="Cari IP, rule ID, catatan…" autocomplete="off" spellcheck="false">
+        <div class="search-input-wrap">
+          ${icon('search')}
+          <input class="input" id="flag-search" type="search" value="${esc(query.q)}" placeholder="Cari IP, rule ID, catatan…" autocomplete="off" spellcheck="false">
+        </div>
       </div>
     </section>
 
-    <section id="flag-groups-region" aria-live="polite">${resultsContent}</section>
+    <section id="flag-groups-region" role="tabpanel" aria-live="polite">${resultsContent}</section>
 
-    <dialog class="app-dialog" id="flag-rule-dialog" aria-labelledby="flag-rule-dialog-title">
+    <dialog class="app-dialog" id="flag-rule-dialog" closedby="any" aria-labelledby="flag-rule-dialog-title">
       <div class="dialog-header">
         <h2 id="flag-rule-dialog-title">Tandai Custom Rule Sudah Dibuat</h2>
         <button class="button icon-button" type="button" data-close-flag-rule aria-label="Tutup dialog">${icon('close')}</button>

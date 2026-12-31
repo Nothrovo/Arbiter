@@ -1,4 +1,4 @@
-import { esc, icon, severity, defangText } from '../../ui/primitives.js';
+import { esc, icon, severity, defangText, bindTablistKeyboard } from '../../ui/primitives.js';
 import { withParams } from '../../router.js';
 import { tenantScope, tenantValues } from '../../state/scope.js';
 import {
@@ -72,15 +72,15 @@ function renderStageMock(stage, state) {
           ${MOCK_TRIAGE_ROWS.map((row, idx) => {
             const checked = state.selectedAlerts.has(row.id);
             return `
-              <label class="about-mock-triage-row ${checked ? 'is-selected' : ''}" data-mock-row="${idx}">
-                <input type="checkbox" ${checked ? 'checked' : ''} tabindex="-1" aria-hidden="true">
+              <button type="button" class="about-mock-triage-row ${checked ? 'is-selected' : ''}" data-mock-row="${idx}" aria-pressed="${checked}">
+                <span class="about-mock-check" aria-hidden="true">${checked ? icon('check') : ''}</span>
                 <span class="mono meta about-row-id">${esc(row.id)}</span>
                 <span class="about-row-rule">${esc(row.rule)}</span>
                 <span class="mono meta">${esc(row.ip)}</span>
                 ${severity(row.level)}
                 <span class="badge neutral">${esc(row.intel)}</span>
                 ${row.lockTp ? '<span class="badge medium mono">lock_tp</span>' : ''}
-              </label>
+              </button>
             `;
           }).join('')}
         </div>
@@ -144,9 +144,9 @@ function renderStageMock(stage, state) {
         <div class="about-mock-card">
           <div class="about-mock-row">
             <strong>Pratinjau Output</strong>
-            <span class="badge ${masked ? 'medium' : 'neutral'}">${masked ? 'Versi tersamarkan—tinjau sebelum dibagikan' : 'Mode asli internal'}</span>
+            <span id="about-redact-badge" class="badge ${masked ? 'medium' : 'neutral'}">${masked ? 'Versi tersamarkan—tinjau sebelum dibagikan' : 'Mode asli internal'}</span>
           </div>
-          <pre class="about-mock-pre mono">tenant: tenant-lab | host: web-app-01
+          <pre id="about-redact-pre" class="about-mock-pre mono">tenant: tenant-lab | host: web-app-01
 source: ${esc(ipText)}
 target: ${esc(urlText)}</pre>
         </div>
@@ -218,12 +218,22 @@ export async function mount(ctx) {
     const nextBtn = root.querySelector('#about-stage-next');
     if (!tabsEl || !panelEl) return;
 
-    tabsEl.innerHTML = ABOUT_STAGES.map((stage, idx) => {
-      const active = idx === state.stageIndex;
-      return `<button type="button" class="tab" role="tab" aria-selected="${active}" data-stage-idx="${idx}">${esc(stage.short)}</button>`;
-    }).join('');
+    if (!tabsEl.children.length) {
+      tabsEl.innerHTML = ABOUT_STAGES.map((stage, idx) => {
+        const active = idx === state.stageIndex;
+        return `<button type="button" class="tab" role="tab" id="about-stage-tab-${esc(stage.id)}" aria-controls="about-stage-panel" aria-selected="${active}" tabindex="${active ? '0' : '-1'}" data-stage-idx="${idx}">${esc(stage.short)}</button>`;
+      }).join('');
+    } else {
+      for (const tabBtn of tabsEl.querySelectorAll('[role="tab"]')) {
+        const active = Number(tabBtn.dataset.stageIdx) === state.stageIndex;
+        tabBtn.setAttribute('aria-selected', String(active));
+        tabBtn.setAttribute('tabindex', active ? '0' : '-1');
+      }
+    }
 
     const current = ABOUT_STAGES[state.stageIndex];
+    panelEl.setAttribute('role', 'tabpanel');
+    panelEl.setAttribute('aria-labelledby', `about-stage-tab-${current.id}`);
     if (counterEl) counterEl.textContent = `${state.stageIndex + 1} / ${ABOUT_STAGES.length}`;
     if (prevBtn) prevBtn.disabled = state.stageIndex === 0;
     if (nextBtn) nextBtn.disabled = state.stageIndex === ABOUT_STAGES.length - 1;
@@ -245,6 +255,21 @@ export async function mount(ctx) {
         ${renderStageMock(current, state)}
       </div>
     `;
+  }
+
+  function updateRedactPreview() {
+    const badge = root.querySelector('#about-redact-badge');
+    const pre = root.querySelector('#about-redact-pre');
+    if (!badge || !pre) {
+      renderStages();
+      return;
+    }
+    const masked = state.redactEnabled;
+    const rawIp = '198.51.100.42';
+    const rawUrl = 'https://lab.example.invalid/login';
+    badge.className = `badge ${masked ? 'medium' : 'neutral'}`;
+    badge.textContent = masked ? 'Versi tersamarkan—tinjau sebelum dibagikan' : 'Mode asli internal';
+    pre.textContent = `tenant: tenant-lab | host: web-app-01\nsource: ${masked ? defangText(rawIp) : rawIp}\ntarget: ${masked ? defangText(rawUrl) : rawUrl}`;
   }
 
   function renderFeatures() {
@@ -443,6 +468,7 @@ export async function mount(ctx) {
 
   renderStages();
   renderFeatures();
+  bindTablistKeyboard(root.querySelector('#about-stage-tabs'), { signal });
 
   root.addEventListener(
     'click',
@@ -503,7 +529,7 @@ export async function mount(ctx) {
     event => {
       if (event.target.id === 'about-toggle-redact') {
         state.redactEnabled = Boolean(event.target.checked);
-        renderStages();
+        updateRedactPreview();
       }
     },
     { signal }

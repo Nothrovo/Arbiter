@@ -618,7 +618,8 @@ class FlagWorkspaceTests(unittest.TestCase):
 
     def test_analyst_review_isolation_ownership_protection_and_review_date_filter(self):
         self._seed_rich_alerts()
-        login = self.client.post("/api/auth/login", json={"username": "admin", "password": "arbiter123"})
+        with patch.dict(os.environ, {"ARBITER_ADMIN_PASSWORD": "arbiter123"}):
+            login = self.client.post("/api/auth/login", json={"username": "admin", "password": "arbiter123"})
         self.assertEqual(login.status_code, 200, login.text)
         admin_token = login.json()["token"]
         admin_headers = {"Authorization": f"Bearer {admin_token}"}

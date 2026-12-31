@@ -73,8 +73,8 @@ syncThemeSwitcher(getTheme());
 function notify(message,kind='info'){
   const region=document.querySelector('#notifications');clearTimeout(notifyTimer);
   region.innerHTML=`<div class="notice" data-kind="${esc(kind)}"><p>${esc(message)}</p><button class="button icon-button" aria-label="Tutup pemberitahuan">${icon('close')}</button></div>`;
-  region.querySelector('button').addEventListener('click',()=>{region.innerHTML='';});
-  if(kind!=='error')notifyTimer=setTimeout(()=>{region.innerHTML='';},5500);
+  region.querySelector('button').addEventListener('click',()=>{region.replaceChildren();});
+  if(kind!=='error')notifyTimer=setTimeout(()=>{region.replaceChildren();},5500);
 }
 function canLeave(next){
   if(guard&&!guard()&&!confirm('Ada perubahan yang belum disimpan. Tinggalkan halaman dan buang perubahan?'))return false;
@@ -97,7 +97,7 @@ function applyUserPermissions(){
   }
   const slot=document.querySelector('#user-session-slot');
   if(!slot)return;
-  if(!currentUser){slot.innerHTML='';return;}
+  if(!currentUser){slot.replaceChildren();return;}
   const roleLabel=roleLabels[currentUser.role]||'Analis';
   const badgeClass=currentUser.role==='admin'?'warning':currentUser.role==='director'?'info':'neutral';
   slot.innerHTML=`<span class="badge ${badgeClass}" title="Masuk sebagai ${esc(currentUser.display_name||currentUser.username)} (${roleLabel})">${esc(currentUser.username)} · ${roleLabel}</span><button class="button" type="button" id="logout-button" aria-label="Keluar sesi">Keluar</button>`;
@@ -386,8 +386,8 @@ window.addEventListener('arbiter:realtime-changed',event=>{if(event.detail){real
 window.addEventListener('arbiter:flags-changed',()=>{checkFlagSummary();});
 const pullActivity=document.querySelector('#pull-activity');
 if(pullActivity)pullActivity.innerHTML=`${icon('upload')}<span class="pull-activity-label">Mengambil alert…</span>`;
-async function checkPullActivity(){
-  if(!pullActivity||!currentUser)return;
+async function checkPullActivity(force=false){
+  if(!pullActivity||!currentUser||(!force&&document.hidden))return;
   try{
     const body=await json('/api/alerts/pull',{timeout:10000});
     const active=(body.jobs||[]).find(job=>job.status==='queued'||job.status==='running');
@@ -399,9 +399,37 @@ async function checkPullActivity(){
   }catch{pullActivity.hidden=true;}
 }
 
+document.addEventListener('click',e=>{
+  for(const menu of document.querySelectorAll('details.format-menu[open]')){
+    if(menu.id==='theme-switcher')continue;
+    if(!menu.contains(e.target))menu.open=false;
+  }
+});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){
+    for(const menu of document.querySelectorAll('details.format-menu[open]')){
+      if(menu.id==='theme-switcher')continue;
+      menu.open=false;
+      menu.querySelector('summary')?.focus();
+    }
+  }
+});
+if(typeof HTMLDialogElement!=='undefined'&&!('closedBy' in HTMLDialogElement.prototype)){
+  const outside=(e,dlg)=>{const r=dlg.getBoundingClientRect();return e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom;};
+  let pressedDialog=null;
+  document.addEventListener('pointerdown',e=>{
+    const dlg=e.target instanceof HTMLDialogElement?e.target:null;
+    pressedDialog=dlg&&dlg.open&&dlg.getAttribute('closedby')==='any'&&outside(e,dlg)?dlg:null;
+  });
+  document.addEventListener('pointerup',e=>{
+    if(pressedDialog&&pressedDialog.open&&outside(e,pressedDialog))pressedDialog.close();
+    pressedDialog=null;
+  });
+}
+
 sidebar.addEventListener('keydown',e=>{if(e.key==='Escape')closeNav();if(e.key==='Tab'&&sidebar.classList.contains('is-open')){const focusable=[...sidebar.querySelectorAll('a,button')].filter(el=>el.getClientRects().length);const first=focusable[0],last=focusable.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
 document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();main.focus();});
 window.addEventListener('beforeunload',e=>{if(guard&&!guard()){e.preventDefault();e.returnValue='';}});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){health();if(currentUser)checkPullActivity();}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){health();if(currentUser)checkPullActivity(true);}});
 window.addEventListener('online',health);window.addEventListener('offline',health);
 router.start();checkPullActivity();setInterval(()=>{health();checkPullActivity();},15000);

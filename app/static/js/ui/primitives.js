@@ -52,3 +52,24 @@ export function defangText(text) {
     .replace(/\b(https?):\/\//gi, '$1[://]')
     .replace(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/g, '$1.$2.$3[.]$4');
 }
+export function bindTablistKeyboard(container, { signal } = {}) {
+  if (!container) return;
+  container.addEventListener('keydown', event => {
+    const tab = event.target?.closest?.('[role="tab"]');
+    if (!tab) return;
+    const list = tab.closest('[role="tablist"]');
+    if (!list) return;
+    const tabs = [...list.querySelectorAll('[role="tab"]')].filter(el => !el.disabled);
+    const idx = tabs.indexOf(tab);
+    if (idx === -1) return;
+    let next = null;
+    if (event.key === 'ArrowRight') next = tabs[(idx + 1) % tabs.length];
+    else if (event.key === 'ArrowLeft') next = tabs[(idx - 1 + tabs.length) % tabs.length];
+    else if (event.key === 'Home') next = tabs[0];
+    else if (event.key === 'End') next = tabs[tabs.length - 1];
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+    next.click();
+  }, signal ? { signal } : undefined);
+}

@@ -202,7 +202,7 @@ export async function mount(ctx) {
       return '<p class="meta">Belum ada aturan pengecualian. Antrean Triage dan Statistik masih menampilkan semua alert.</p>';
     }
     return rules.map(rule => `
-      <div class="split exclusion-rule" data-exclusion-control data-exclusion-id="${esc(rule.id)}" style="padding:var(--space-3);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);align-items:center;gap:var(--space-3);flex-wrap:wrap;${rule.enabled ? '' : 'opacity:.62'}">
+      <div class="split exclusion-rule" data-exclusion-control data-exclusion-id="${esc(rule.id)}" style="padding:var(--space-3);border:1px solid var(--border);border-radius:var(--radius-control);align-items:center;gap:var(--space-3);flex-wrap:wrap;${rule.enabled ? '' : 'opacity:.62'}">
         <div style="min-width:0;flex:1 1 260px">
           <div style="display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap">
             <span class="badge neutral">${esc(exclusionFieldLabel(rule.field))}</span>
@@ -324,7 +324,7 @@ export async function mount(ctx) {
           <div class="split">
             <div>
               <h2 class="section-heading">Pengecualian kustom (Exclude)</h2>
-              <p class="meta">Sembunyikan alert yang sudah diketahui dari <strong>Triage</strong>, <strong>Statistik</strong>, ringkasan, dan kandidat AI Triage. Alert tidak dihapus: bukti insiden dan ekspor yang memilih alert/insiden secara eksplisit tetap utuh. Pola memakai <span class="mono">*</span> (banyak karakter) dan <span class="mono">?</span> (satu karakter).</p>
+              <p class="meta">Sembunyikan alert yang sudah diketahui dari <strong>Triage</strong>, <strong>Statistik</strong>, dan ringkasan. Alert tidak dihapus: bukti insiden dan ekspor yang memilih alert/insiden secara eksplisit tetap utuh. Pola memakai <span class="mono">*</span> (banyak karakter) dan <span class="mono">?</span> (satu karakter).</p>
             </div>
             <span class="badge ${exStats.active ? 'warning' : 'neutral'}"><span class="status-dot"></span>${exStats.active} aktif${exStats.inert ? ` · ${exStats.inert} nonaktif` : ''}</span>
           </div>
@@ -335,7 +335,7 @@ export async function mount(ctx) {
             ${renderExclusionRows(data)}
           </div>
 
-          <div class="form-grid" data-exclusion-control style="margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--border-subtle)">
+          <div class="form-grid" data-exclusion-control style="margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--border)">
             <div class="field">
               <label for="exclusion-field">Field</label>
               <select class="select" id="exclusion-field" name="exclusion_field">
@@ -359,7 +359,7 @@ export async function mount(ctx) {
             <span class="inline-status" id="exclusion-status" role="status"></span>
           </div>
 
-          <div class="field" data-exclusion-control style="margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--border-subtle)">
+          <div class="field" data-exclusion-control style="margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--border)">
             <label for="exclusion-wazuh-query">Impor query Wazuh</label>
             <textarea class="input mono" id="exclusion-wazuh-query" name="exclusion_wazuh_query" rows="3" spellcheck="false" placeholder="not (data.url: (*/mhs/* or */repository/*) or syscheck.path: */var/www/vendor/*)"></textarea>
             <span class="meta">Tempel query <span class="mono">not (...)</span> dengan format <span class="mono">field: pola</span>. Setiap pola menjadi aturan glob/persis. Field yang didukung: data.url, data.srcip, agent.name, rule.description, data.referer, data.user_agent, data.status, syscheck.path, location, tenant.</span>
@@ -426,9 +426,9 @@ export async function mount(ctx) {
               <span class="meta">Berlaku sebagai preferensi awal; tombol di header tetap bisa menutup atau membuka kapan saja.</span>
             </div>
             <div class="field" style="grid-column:1/-1">
-              <label>Tema warna</label>
-              <div class="theme-picker" role="radiogroup" aria-label="Pilih tema warna">
-                ${THEMES.map(([key, label, sw]) => `<button type="button" class="theme-option ${getTheme() === key ? 'active' : ''}" data-theme="${key}" aria-pressed="${getTheme() === key}" title="${esc(label)}"><span class="theme-dot" style="background:${sw}"></span>${esc(label)}</button>`).join('')}
+              <span id="theme-picker-label">Tema warna</span>
+              <div class="theme-picker" role="radiogroup" aria-labelledby="theme-picker-label">
+                ${THEMES.map(([key, label, sw]) => `<button type="button" role="radio" class="theme-option ${getTheme() === key ? 'active' : ''}" data-theme="${key}" aria-checked="${getTheme() === key}" title="${esc(label)}"><span class="theme-dot" style="background:${sw}"></span>${esc(label)}</button>`).join('')}
               </div>
               <span class="meta">Berlaku seketika dan tersimpan pada akun Anda.</span>
             </div>
@@ -455,7 +455,7 @@ export async function mount(ctx) {
             const roleLabel = u.role === 'admin' ? 'Admin' : u.role === 'director' ? 'Director / Lead' : 'Analis';
             const roleClass = u.role === 'admin' ? 'warning' : u.role === 'director' ? 'info' : 'neutral';
             return `
-            <div class="split" style="padding:var(--space-3);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);align-items:center;gap:var(--space-3);flex-wrap:wrap" data-user-row="${esc(u.username)}">
+            <div class="split" style="padding:var(--space-3);border:1px solid var(--border);border-radius:var(--radius-control);align-items:center;gap:var(--space-3);flex-wrap:wrap" data-user-row="${esc(u.username)}">
               <div>
                 <strong>${esc(u.display_name || u.username)}</strong>
                 <span class="mono meta" style="margin-left:var(--space-2)">@${esc(u.username)}</span>
@@ -467,7 +467,7 @@ export async function mount(ctx) {
                   <option value="director" ${u.role === 'director' ? 'selected' : ''}>Director / Lead</option>
                   <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Admin</option>
                 </select>
-                <input class="input" type="password" data-user-password="${esc(u.username)}" placeholder="Password baru (opsional)" autocomplete="new-password" style="width:190px">
+                <input class="input" type="password" data-user-password="${esc(u.username)}" aria-label="Password baru untuk ${esc(u.username)}" placeholder="Password baru (opsional)" autocomplete="new-password" style="width:190px">
                 <button class="button" type="button" data-action="update-user" data-username="${esc(u.username)}">Perbarui</button>
                 <button class="button" type="button" data-action="delete-user" data-username="${esc(u.username)}">Hapus</button>
               </div>
@@ -475,7 +475,7 @@ export async function mount(ctx) {
           `;}).join('') || '<p class="meta">Memuat daftar akun…</p>'}
         </div>
 
-        <form id="user-create-form" class="stack" style="margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--border-subtle)" novalidate>
+        <form id="user-create-form" class="stack" style="margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--border)" novalidate>
           <h3 class="section-heading" style="font-size:0.95rem">Tambah akun baru</h3>
           <div class="form-grid">
             <div class="field">
@@ -530,12 +530,42 @@ export async function mount(ctx) {
     return error?.message || 'Gagal menyimpan aturan pengecualian.';
   }
 
+  function renderUserListOnly() {
+    const listEl = root.querySelector('#user-list');
+    const countBadge = root.querySelector('#user-management-section .badge.neutral');
+    if (!listEl) return false;
+    if (countBadge) countBadge.textContent = `${users.length} akun`;
+    listEl.innerHTML = users.map(u => {
+      const roleLabel = u.role === 'admin' ? 'Admin' : u.role === 'director' ? 'Director / Lead' : 'Analis';
+      const roleClass = u.role === 'admin' ? 'warning' : u.role === 'director' ? 'info' : 'neutral';
+      return `
+      <div class="split" style="padding:var(--space-3);border:1px solid var(--border);border-radius:var(--radius-control);align-items:center;gap:var(--space-3);flex-wrap:wrap" data-user-row="${esc(u.username)}">
+        <div>
+          <strong>${esc(u.display_name || u.username)}</strong>
+          <span class="mono meta" style="margin-left:var(--space-2)">@${esc(u.username)}</span>
+          <span class="badge ${roleClass}" style="margin-left:var(--space-2)">${roleLabel}</span>
+        </div>
+        <div style="display:flex;gap:var(--space-2);align-items:center;flex-wrap:wrap">
+          <select class="select" data-user-role="${esc(u.username)}" aria-label="Role untuk ${esc(u.username)}" style="width:auto">
+            <option value="analyst" ${u.role === 'analyst' ? 'selected' : ''}>Analis (L1/L2)</option>
+            <option value="director" ${u.role === 'director' ? 'selected' : ''}>Director / Lead</option>
+            <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Admin</option>
+          </select>
+          <input class="input" type="password" data-user-password="${esc(u.username)}" aria-label="Password baru untuk ${esc(u.username)}" placeholder="Password baru (opsional)" autocomplete="new-password" style="width:190px">
+          <button class="button" type="button" data-action="update-user" data-username="${esc(u.username)}">Perbarui</button>
+          <button class="button" type="button" data-action="delete-user" data-username="${esc(u.username)}">Hapus</button>
+        </div>
+      </div>`;
+    }).join('') || '<p class="meta">Belum ada akun tersedia.</p>';
+    return true;
+  }
+
   async function loadUsers() {
     try {
       const res = await json('/api/auth/users', {signal, timeout: 10000});
       if (Array.isArray(res?.users)) {
         users = res.users;
-        if (settings) render();
+        if (settings && !renderUserListOnly()) render();
       }
     } catch {
       /* Ignore if user endpoint not reachable in minimal mock */
@@ -561,7 +591,7 @@ export async function mount(ctx) {
     if (event.target.closest('#settings-form')) setDirty(true);
   }, {signal});
   root.addEventListener('keydown', event => {
-    if (event.key !== 'Enter' || !event.target.closest('[data-exclusion-control]') || event.target.matches('textarea')) return;
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || !event.target.closest('[data-exclusion-control]') || event.target.matches('textarea')) return;
     event.preventDefault();
     if (event.target.id === 'exclusion-pattern') root.querySelector('[data-action=add-exclusion]')?.click();
   }, {signal});

@@ -173,7 +173,7 @@ export function mount(ctx) {
     if (!selectEl) return;
 
     selectEl.innerHTML = '<option value="">Memuat daftar insiden…</option>';
-    if (hintEl) hintEl.innerHTML = '';
+    if (hintEl) hintEl.replaceChildren();
 
     try {
       const activeTenants = tenantValues(query);
@@ -193,7 +193,7 @@ export function mount(ctx) {
       if (err.name !== 'AbortError') {
         selectEl.innerHTML = `<option value="">Gagal memuat insiden (${esc(err.message || 'Koneksi error')})</option>`;
         if (hintEl) {
-          hintEl.innerHTML = `<span style="color:var(--danger, #ff8b8b);">Gagal terhubung ke server. Pastikan layanan aktif lalu klik 'Muat ulang'.</span>`;
+          hintEl.innerHTML = `<span style="color:var(--critical);">Gagal terhubung ke server. Pastikan layanan aktif lalu klik 'Muat ulang'.</span>`;
         }
       }
     }
@@ -823,6 +823,7 @@ export function mount(ctx) {
 
   on(root, 'keydown', e => {
     if (e.key === 'Enter' && e.target.matches('[data-filter-builder="stats-flt"] [data-filter-value], [data-filter-builder="stats-flt"] [data-filter-value2]')) {
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       const added = readFilterBuilder(root, 'stats-flt');
       if (!added) {
@@ -833,6 +834,7 @@ export function mount(ctx) {
       return;
     }
     if (e.target.id === 'stats-pattern-input' && e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       const val = e.target.value?.trim() || '';
       if (val) updateRoute({pattern: val});

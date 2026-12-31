@@ -92,7 +92,7 @@ export async function mount(ctx) {
             <span class="meta" id="ec-count"></span>
           </div>
 
-          <div class="tabs" role="tablist" aria-label="Kategori kode" style="flex-wrap:wrap">
+          <div class="tabs" role="group" aria-label="Kategori kode" style="flex-wrap:wrap">
             ${ERROR_CODE_CATEGORIES.map(([key, label]) => `
               <button type="button" class="tab" data-ec-cat="${esc(key)}" aria-pressed="${activeCategory === key}">${esc(label)}</button>
             `).join('')}

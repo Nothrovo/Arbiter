@@ -62,7 +62,7 @@ from app.intel import (
     upsert_ip_cache,
 )
 import app.database as db_module
-from app.database import get_db, init_database, ingest_alert_with_dedup
+from app.database import get_db, init_database, ingest_alert_with_dedup, ingest_alerts_batch
 from app.exports import (
     FLAG_EXPORT_COLUMNS,
     generate_docx_landscape_report,
@@ -116,6 +116,7 @@ async def lifespan(app: FastAPI):
         # Startup must not fail if legacy credential migration is not possible.
         pass
     yield
+    db_module.close_pools()
 
 
 app = FastAPI(
@@ -195,7 +196,7 @@ async def no_cache_and_auth_middleware(request: Request, call_next):
             or path.startswith("/api/auth/users")
         )
         if enforce_auth:
-            user = _extract_request_user(request)
+            user = await asyncio.to_thread(_extract_request_user, request)
             if not user:
                 return JSONResponse(
                     {"detail": "Sesi login diperlukan. Silakan login terlebih dahulu."},
@@ -282,22 +283,40 @@ def get_tenants():
 MAX_IMPORT_BYTES = 50 * 1024 * 1024
 
 
+def _is_postgres_conn(conn: Any) -> bool:
+    return type(conn).__module__.startswith("psycopg") and hasattr(conn, "executemany")
+
+
 def _process_alerts_ingest(raw_alerts: list[dict[str, Any]]) -> dict[str, int]:
     inserted_count = 0
     dedup_count = 0
     skipped_count = 0
     with get_db() as conn:
-        for item in raw_alerts:
-            try:
-                with _savepoint(conn):
-                    normalized = normalize_alert(item)
-                    inserted, deduped = ingest_alert_with_dedup(conn, normalized)
-                if inserted:
-                    inserted_count += 1
-                elif deduped:
-                    dedup_count += 1
-            except Exception:
-                skipped_count += 1
+        if _is_postgres_conn(conn):
+            normalized_batch: list[dict[str, Any]] = []
+            for item in raw_alerts:
+                try:
+                    normalized_batch.append(normalize_alert(item))
+                except Exception:
+                    skipped_count += 1
+            for idx in range(0, len(normalized_batch), 500):
+                chunk = normalized_batch[idx : idx + 500]
+                ins, dup, fail = ingest_alerts_batch(conn, chunk)
+                inserted_count += ins
+                dedup_count += dup
+                skipped_count += fail
+        else:
+            for item in raw_alerts:
+                try:
+                    with _savepoint(conn):
+                        normalized = normalize_alert(item)
+                        inserted, deduped = ingest_alert_with_dedup(conn, normalized)
+                    if inserted:
+                        inserted_count += 1
+                    elif deduped:
+                        dedup_count += 1
+                except Exception:
+                    skipped_count += 1
     return {
         "parsed": len(raw_alerts),
         "inserted": inserted_count,
@@ -335,11 +354,11 @@ async def import_file(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="File must be UTF-8 encoded text/JSON") from exc
 
     try:
-        alerts, warnings = parse_export(content)
+        alerts, warnings = await asyncio.to_thread(parse_export, content)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    stats = _process_alerts_ingest(alerts)
+    stats = await asyncio.to_thread(_process_alerts_ingest, alerts)
     return {**stats, "warnings": warnings}
 
 
@@ -2691,19 +2710,31 @@ def api_realtime_pull(request: Request, payload: dict[str, Any] | None = Body(de
     inserted = 0
     deduplicated = 0
     with get_db() as conn:
-        for item in docs:
-            try:
-                with _savepoint(conn):
-                    normalized = normalize_alert(item)
-                    did_insert, did_dedup = ingest_alert_with_dedup(conn, normalized)
-                if did_insert:
-                    inserted += 1
-                else:
-                    # Covers both signature merges and alerts that already exist by
-                    # alert_id/wazuh_id; both are "not new" for reporting purposes.
-                    deduplicated += 1
-            except Exception:
-                continue
+        if _is_postgres_conn(conn):
+            normalized_batch: list[dict[str, Any]] = []
+            for item in docs:
+                try:
+                    normalized_batch.append(normalize_alert(item))
+                except Exception:
+                    continue
+            for idx in range(0, len(normalized_batch), 500):
+                ins, dup, _fail = ingest_alerts_batch(conn, normalized_batch[idx : idx + 500])
+                inserted += ins
+                deduplicated += dup
+        else:
+            for item in docs:
+                try:
+                    with _savepoint(conn):
+                        normalized = normalize_alert(item)
+                        did_insert, did_dedup = ingest_alert_with_dedup(conn, normalized)
+                    if did_insert:
+                        inserted += 1
+                    else:
+                        # Covers both signature merges and alerts that already exist by
+                        # alert_id/wazuh_id; both are "not new" for reporting purposes.
+                        deduplicated += 1
+                except Exception:
+                    continue
         # Persist the pull timestamp and any updated severity selection.
         if not custom_range or not custom_time_to:
             stored["realtime"]["last_pull_at"] = now.isoformat()

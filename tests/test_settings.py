@@ -547,8 +547,9 @@ class SettingsAPITests(unittest.TestCase):
         unauth = self.client.get("/api/tenants", headers={"X-Arbiter-Auth-Enforce": "1"})
         self.assertEqual(unauth.status_code, 401)
 
-        # Login with default admin account
-        login = self.client.post("/api/auth/login", json={"username": "admin", "password": "arbiter123"})
+        # Login with configured admin account
+        with patch.dict(os.environ, {"ARBITER_ADMIN_PASSWORD": "arbiter123"}):
+            login = self.client.post("/api/auth/login", json={"username": "admin", "password": "arbiter123"})
         self.assertEqual(login.status_code, 200, login.text)
         token = login.json()["token"]
         self.assertEqual(login.json()["user"]["role"], "admin")

@@ -75,11 +75,12 @@ export async function mount(ctx) {
 
           <textarea
             id="wq-notepad"
+            aria-label="Catatan Query Wazuh"
             class="input mono"
             rows="16"
             spellcheck="false"
             placeholder="Contoh:&#10;not (&quot;payload_1&quot; or &quot;payload_2&quot;)&#10;&#10;atau catatan filter query Wazuh sehari-hari…"
-            style="width:100%; min-height:340px; font-family:var(--font-mono); font-size:0.9rem; line-height:1.55; resize:vertical; padding:var(--space-3);"
+            style="width:100%; min-height:340px; font-family:var(--mono); font-size:0.9rem; line-height:1.55; resize:vertical; padding:var(--space-3);"
           >${esc(notepad)}</textarea>
         </section>
 
@@ -91,7 +92,7 @@ export async function mount(ctx) {
             </div>
           </div>
 
-          <form id="wq-note-form" class="stack" style="margin-top:var(--space-3); padding-bottom:var(--space-3); border-bottom:1px solid var(--border-subtle)" novalidate>
+          <form id="wq-note-form" class="stack" style="margin-top:var(--space-3); padding-bottom:var(--space-3); border-bottom:1px solid var(--border)" novalidate>
             <div class="form-grid">
               <div class="field">
                 <label for="wq-note-title">Judul catatan</label>
@@ -114,7 +115,7 @@ export async function mount(ctx) {
                 rows="4"
                 spellcheck="false"
                 placeholder="not ([payload])"
-                style="width:100%; font-family:var(--font-mono); resize:vertical;"
+                style="width:100%; font-family:var(--mono); resize:vertical;"
                 required
               ></textarea>
             </div>

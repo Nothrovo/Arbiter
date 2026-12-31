@@ -15,7 +15,7 @@ function harness(t, params = 'tenant=Synthetic+North&facet=rule_id&facet_value=4
   const navigations = [];
   const notices = [];
   function element() {
-    return {innerHTML: '', textContent: '', style: {}, addEventListener() {}, close() {}, showModal() {}};
+    return {innerHTML: '', textContent: '', style: {}, addEventListener() {}, close() {}, showModal() {}, replaceChildren() { this.innerHTML = ''; }};
   }
   for (const id of ['stats-results', 'stats-batch-incident-dialog', 'stats-batch-incident-form', 'stats-batch-incident-select', 'stats-batch-incident-hint', 'stats-batch-incident-count', 'stats-applied-filters']) {
     elements.set(`#${id}`, element());

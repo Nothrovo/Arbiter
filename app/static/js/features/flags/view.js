@@ -1,4 +1,5 @@
 import {json, apiURL, copyText, copyHTML, download, request} from '../../api/client.js';
+import {bindTablistKeyboard, esc} from '../../ui/primitives.js';
 import {withParams} from '../../router.js';
 import {localDayBoundsFromDateInput, reviewDateRangeForPreset, tenantValues} from '../../state/scope.js';
 import {
@@ -30,12 +31,33 @@ export function mount(ctx) {
   let pendingRuleTarget = null;
   let reviewers = [];
 
+  bindTablistKeyboard(root, {signal});
+
   async function loadReviewers() {
     try {
       const res = await json('/api/reviewers', {signal, timeout: 8000});
       if (signal.aborted) return;
       reviewers = Array.isArray(res?.reviewers) ? res.reviewers : [];
-      paint();
+      const select = root.querySelector('#flag-reviewer-filter');
+      if (!select) {
+        paint();
+        return;
+      }
+      const selectedReviewer = query.reviewer || 'all';
+      const seen = new Set(['all']);
+      const opts = [`<option value="all"${selectedReviewer === 'all' ? ' selected' : ''}>Semua reviewer</option>`];
+      for (const user of reviewers) {
+        const uname = String(user?.username || '').trim();
+        if (!uname || seen.has(uname)) continue;
+        seen.add(uname);
+        const label = String(user?.display_name || uname);
+        const suffix = ctx.user?.username && uname === ctx.user.username ? ' (akun saya)' : '';
+        opts.push(`<option value="${esc(uname)}"${selectedReviewer === uname ? ' selected' : ''}>${esc(label)}${esc(suffix)}</option>`);
+      }
+      if (selectedReviewer !== 'all' && !seen.has(selectedReviewer)) {
+        opts.push(`<option value="${esc(selectedReviewer)}" selected>@${esc(selectedReviewer)}</option>`);
+      }
+      select.innerHTML = opts.join('');
     } catch { /* ignore reviewer list failure */ }
   }
 
@@ -602,6 +624,7 @@ export function mount(ctx) {
 
   root.addEventListener('keydown', e => {
     if (e.target.id === 'flag-pattern-input' && e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       const pat = String(e.target.value || '').trim();
       const mode = String(root.querySelector('#flag-pattern-mode')?.value || 'contains');

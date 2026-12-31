@@ -10,11 +10,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import threading
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
 PREFIX = "fernet:v1:"
+_fernet_lock = threading.RLock()
+_fernet_cache: tuple[tuple[str, str, int, int] | None, Fernet | None] = (None, None)
 
 
 class SecretStoreError(RuntimeError):
@@ -54,9 +57,41 @@ def _read_or_create_key_file() -> str:
 
 
 def _fernet() -> Fernet:
-    raw = os.getenv("ARBITER_SECRET_KEY", "").strip()
-    if not raw:
-        raw = _read_or_create_key_file()
+    global _fernet_cache
+    env_raw = os.getenv("ARBITER_SECRET_KEY", "").strip()
+    if env_raw:
+        cache_key = ("env", env_raw, 0, 0)
+        with _fernet_lock:
+            if _fernet_cache[0] == cache_key and _fernet_cache[1] is not None:
+                return _fernet_cache[1]
+            instance = _build_fernet(env_raw)
+            _fernet_cache = (cache_key, instance)
+            return instance
+
+    path = _key_path()
+    try:
+        st = path.stat()
+        cache_key = ("file", str(path), st.st_mtime_ns, st.st_size)
+        with _fernet_lock:
+            if _fernet_cache[0] == cache_key and _fernet_cache[1] is not None:
+                return _fernet_cache[1]
+    except OSError:
+        cache_key = None
+
+    raw = _read_or_create_key_file()
+    try:
+        st = path.stat()
+        cache_key = ("file", str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    instance = _build_fernet(raw)
+    if cache_key is not None:
+        with _fernet_lock:
+            _fernet_cache = (cache_key, instance)
+    return instance
+
+
+def _build_fernet(raw: str) -> Fernet:
     try:
         return Fernet(raw.encode("utf-8"))
     except (ValueError, TypeError):

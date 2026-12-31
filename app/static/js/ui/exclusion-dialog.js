@@ -18,8 +18,10 @@ export function openExclusionDialog({
   values = {},
   onSaved,
 } = {}) {
+  const invoker = typeof document !== 'undefined' ? document.activeElement : null;
   const dialog = document.createElement('dialog');
   dialog.className = 'app-dialog exclusion-dialog';
+  dialog.setAttribute('closedby', 'any');
   const initialField = EXCLUSION_FIELD_OPTIONS.some(([key]) => key === initial.field) ? initial.field : 'url';
   const initialMatch = EXCLUSION_MATCH_OPTIONS.some(([key]) => key === initial.match) ? initial.match : 'glob';
   dialog.innerHTML = `
@@ -28,7 +30,7 @@ export function openExclusionDialog({
       <button class="button icon-button" type="button" data-close-exclusion aria-label="Tutup dialog pengecualian">${icon('close')}</button>
     </div>
     <form class="stack" novalidate>
-      <p class="meta">Alert yang cocok disembunyikan dari Triage, Statistik, ringkasan, dan AI Triage. Bukti insiden yang sudah ada tidak dihapus.</p>
+      <p class="meta">Alert yang cocok disembunyikan dari Triage, Statistik, dan ringkasan. Bukti insiden yang sudah ada tidak dihapus.</p>
       <div class="form-grid">
         <div class="field">
           <label for="exclusion-dialog-field">Field</label>
@@ -77,10 +79,19 @@ export function openExclusionDialog({
   dialog.addEventListener('close', () => {
     signal?.removeEventListener('abort', onAbort);
     dialog.remove();
+    if (invoker && invoker.isConnected && typeof invoker.focus === 'function') {
+      invoker.focus();
+    }
   }, {once: true});
-  dialog.addEventListener('click', event => {
-    if (event.target === dialog) close();
-  });
+  if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+    let pressedOutside = false;
+    const isOutside = event => {
+      const r = dialog.getBoundingClientRect();
+      return event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom;
+    };
+    dialog.addEventListener('pointerdown', event => { pressedOutside = isOutside(event); });
+    dialog.addEventListener('pointerup', event => { if (pressedOutside && isOutside(event)) close(); });
+  }
   dialog.querySelectorAll('[data-close-exclusion]').forEach(button => {
     button.addEventListener('click', close, {once: true});
   });

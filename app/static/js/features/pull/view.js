@@ -140,7 +140,7 @@ export async function mount(ctx) {
               <span class="badge neutral" id="pull-progress-badge">Menunggu…</span>
               <span class="mono" id="pull-progress-percent">0%</span>
             </div>
-            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="pull-progress-track">
+            <div class="progress-track" role="progressbar" aria-label="Progres pengambilan alert Wazuh" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="pull-progress-track">
               <div class="progress-fill" id="pull-progress-fill" style="width:0%"></div>
             </div>
             <dl class="detail-grid pull-progress-grid">

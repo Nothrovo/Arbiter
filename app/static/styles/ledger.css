@@ -56,8 +56,8 @@
 #stats-applied-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
 #stats-applied-filters:empty{display:none}
 #stats-applied-filters .badge{display:inline-flex;align-items:center;gap:6px}
-.filter-pct{background:rgba(255,255,255,0.08);padding:1px 6px;border-radius:4px}
-.filter-pct.primary-pct{background:rgba(255,255,255,0.18);font-weight:600}
+.filter-pct{background:color-mix(in srgb, var(--text) 10%, transparent);padding:1px 6px;border-radius:4px}
+.filter-pct.primary-pct{background:color-mix(in srgb, var(--text) 18%, transparent);font-weight:600}
 
 /* ── Stats section headings ── */
 .stats-section-heading{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
@@ -184,7 +184,7 @@
 /* ── Desktop ≥768 — compact Triage vertical space ── */
 @media(min-width:768px){
   .triage-page{padding-top:6px}
-  .triage-page>.tabs{top:8px;margin-bottom:4px}
+  .triage-page>.tabs{margin-bottom:8px}
   .triage-page>.toolbar{margin-bottom:4px}
   .triage-page>.page-header{margin-bottom:4px}
   .triage-page>.page-header .page-description{display:none}
