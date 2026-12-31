@@ -6,8 +6,6 @@ services:
     container_name: arbiter
     restart: unless-stopped
     network_mode: host
-    security_opt:
-      - no-new-privileges:true
     mem_limit: ${ARBITER_MEM_LIMIT:-2g}
     environment:
       PORT: ${PORT:-8000}

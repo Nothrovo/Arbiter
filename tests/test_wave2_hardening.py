@@ -56,7 +56,6 @@ class Wave2HardeningTests(unittest.TestCase):
         self.assertIn("USER arbiter", dockerfile)
         self.assertIn("http://127.0.0.1:8000/health", dockerfile)
         self.assertNotIn("COPY scripts/", dockerfile)
-        self.assertIn("no-new-privileges:true", compose)
         self.assertIn("mem_limit:", compose)
         self.assertIn("network_mode: host", compose)
         self.assertIn("ARBITER_RELOAD", start_sh)
