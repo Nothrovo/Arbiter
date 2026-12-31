@@ -165,6 +165,7 @@ def start_pull_job(config: dict[str, Any]) -> str:
                 _JOBS.pop(key, None)
         _JOBS[job_id] = job
         thread = threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"wazuh-pull-{job_id[:8]}")
+        job["_thread"] = thread
         thread.start()
     return job_id
 
@@ -192,6 +193,29 @@ def cancel_job(job_id: str) -> dict[str, Any] | None:
         if job.get("status") in ("queued", "running"):
             job["cancel"].set()
         return _public(job)
+
+
+def shutdown_all_jobs(timeout: float = 10.0) -> int:
+    """Signal all active background pull jobs to cancel and wait briefly for clean exit."""
+    threads: list[threading.Thread] = []
+    signalled = 0
+    with _LOCK:
+        for job in _JOBS.values():
+            if job.get("status") in ("queued", "running"):
+                cancel_evt = job.get("cancel")
+                if hasattr(cancel_evt, "set"):
+                    cancel_evt.set()
+                    signalled += 1
+                thr = job.get("_thread")
+                if isinstance(thr, threading.Thread) and thr.is_alive():
+                    threads.append(thr)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    for thr in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thr.join(timeout=remaining)
+    return signalled
 
 
 def _update_progress(job: dict[str, Any]) -> None:

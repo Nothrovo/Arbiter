@@ -6,6 +6,7 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import re
 import threading
 import time
@@ -77,7 +78,7 @@ from app.exports import (
 from app.filters import build_filter_sql, parse_filters
 from app.parser import parse_export
 from app.privacy import sanitize_text
-from app.pull_jobs import cancel_job, get_job, list_jobs, start_pull_job
+from app.pull_jobs import cancel_job, get_job, list_jobs, shutdown_all_jobs, start_pull_job
 from app.query import REVIEWER_IDENTITY_SQL, alert_where, normalize_tenants, positive_ids, tenant_clause, validated_group_id, PIVOT_DEFINITIONS, FACET_COLUMNS, is_malicious_alert_record
 from app.settings import (
     _normalize_wazuh_timestamp,
@@ -98,6 +99,9 @@ from app.settings import (
 )
 
 
+logger = logging.getLogger("arbiter")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Ensure tables, schemas, and indices are fully initialized on startup.
@@ -107,17 +111,21 @@ async def lifespan(app: FastAPI):
         try:
             init_database()
             break
-        except Exception:
+        except Exception as exc:
+            logger.warning("Database init attempt %d/%d failed: %s", attempt + 1, max_attempts, type(exc).__name__)
             if attempt >= max_attempts - 1:
                 raise
             await asyncio.sleep(1)
     try:
         with get_db() as conn:
             migrate_settings(conn)
-    except Exception:
+    except Exception as exc:
         # Startup must not fail if legacy credential migration is not possible.
-        pass
+        logger.warning("Legacy settings migration skipped: %s", type(exc).__name__)
     yield
+    cancelled = shutdown_all_jobs(timeout=10.0)
+    if cancelled:
+        logger.info("Graceful shutdown signalled %d active pull job(s).", cancelled)
     db_module.close_pools()
 
 
@@ -246,6 +254,8 @@ async def no_cache_and_auth_middleware(request: Request, call_next):
                 )
 
     response = await call_next(request)
+    req_id = (request.headers.get("x-request-id") or "").strip()[:64] or uuid.uuid4().hex[:12]
+    response.headers.setdefault("X-Request-ID", req_id)
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     elif path.startswith("/static/fonts/"):
