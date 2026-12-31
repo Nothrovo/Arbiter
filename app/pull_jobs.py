@@ -30,9 +30,9 @@ PAGE_SIZE_DEFAULT = 2000
 PAGE_SIZE_LIMIT = 10000
 
 _JOBS: dict[str, dict[str, Any]] = {}
-_LOCK = threading.Lock()
-# Progress fields are shared by parallel window workers.
-_STATE_LOCK = threading.Lock()
+_LOCK = threading.RLock()
+# Use the same re-entrant lock for job registry and progress fields to avoid lock-order races.
+_STATE_LOCK = _LOCK
 # Ingest is serialized so batch dedup sees rows committed by the previous page.
 _INGEST_LOCK = threading.Lock()
 WINDOW_WORKERS = 3
@@ -51,8 +51,9 @@ def _public(job: dict[str, Any]) -> dict[str, Any]:
         "windows_done", "windows_total", "current_window", "capped",
         "percent", "error", "index_pattern", "timings", "rate", "eta_seconds",
     )
-    result = {key: job.get(key) for key in fields}
-    result["cancel_requested"] = bool(job.get("cancel"))
+    with _LOCK:
+        result = {key: (dict(job[key]) if key == "timings" and isinstance(job.get(key), dict) else job.get(key)) for key in fields}
+        result["cancel_requested"] = bool(job.get("cancel"))
     return result
 
 

@@ -140,5 +140,7 @@ CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_reviewed_at ON wazuh.alerts(reviewed
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_claim_status ON wazuh.alerts(status, claimed_by, claimed_at);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_flag_rule_status ON wazuh.alerts(flag_color, rule_status, tenant) WHERE flag_color IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_imported_at ON wazuh.alerts(imported_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_group_members_group_id ON wazuh.alert_group_members(group_id);
+CREATE INDEX IF NOT EXISTS idx_report_audit_logs_created_at ON wazuh.report_audit_logs(created_at DESC);
 -- Note: highly-cardinal user_agent, url_path, referer, and arbitrary text pattern
 -- dimensions intentionally do not carry broad btree indexes to prevent bloat on high-volume ingest.

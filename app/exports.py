@@ -24,6 +24,7 @@ from docx import Document
 from docx.enum.section import WD_ORIENT
 from docx.shared import Inches, Pt, RGBColor
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -413,47 +414,59 @@ def generate_xlsx_workbook(
     alerts: list[dict[str, Any]],
     columns: tuple[tuple[str, str], ...] = EXPORT_COLUMNS,
 ) -> io.BytesIO:
-    """Generates a styled Excel workbook (.xlsx) with the canonical evidence table."""
+    """Generates a styled Excel workbook (.xlsx) using write-only streaming mode."""
     alerts = sorted(alerts, key=lambda a: (str(a.get("rule_id") or ""), str(a.get("timestamp") or ""), int(a.get("id") or 0)))
     headers, keys = _table_columns(columns)
-    wb = Workbook()
-    ws = wb.worksheets[0]
-    ws.title = "Wazuh Alerts Triage"
-
-    ws.append(headers)
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet(title="Wazuh Alerts Triage")
 
     header_fill = PatternFill(start_color="1A365D", end_color="1A365D", fill_type="solid")
     header_font = Font(name="Arial", size=9, bold=True, color="FFFFFF")
+    body_font = Font(name="Arial", size=8)
     thin_border = Border(
         left=Side(style="thin", color="CBD5E0"),
         right=Side(style="thin", color="CBD5E0"),
         top=Side(style="thin", color="CBD5E0"),
         bottom=Side(style="thin", color="CBD5E0"),
     )
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    body_align = Alignment(vertical="top", wrap_text=True)
 
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = thin_border
-
-    for idx, item in enumerate(export_rows(alerts), 1):
+    col_widths = [max(len(str(h)), 10) for h in headers]
+    body_rows: list[list[Any]] = []
+    for item in export_rows(alerts):
         row_vals = [
             safe_spreadsheet_cell(_clean_xml_text(item.get(key)) if isinstance(item.get(key), str) else item.get(key))
             for key in keys
         ]
-        ws.append(row_vals)
-        for col_idx in range(1, len(row_vals) + 1):
-            cell = ws.cell(row=idx + 1, column=col_idx)
-            cell.font = Font(name="Arial", size=8)
-            cell.border = thin_border
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
+        for idx, val in enumerate(row_vals):
+            vlen = len(str(val)) if val is not None else 0
+            if vlen > col_widths[idx]:
+                col_widths[idx] = vlen
+        body_rows.append(row_vals)
 
-    for col in ws.columns:
-        max_len = max(len(str(cell.value or "")) for cell in col)
-        col_letter = get_column_letter(col[0].column)
-        ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 60)
+    for idx, width in enumerate(col_widths, 1):
+        ws.column_dimensions[get_column_letter(idx)].width = min(max(width + 3, 10), 60)
+
+    header_cells = []
+    for h in headers:
+        cell = WriteOnlyCell(ws, value=h)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = header_align
+        cell.border = thin_border
+        header_cells.append(cell)
+    ws.append(header_cells)
+
+    for row_vals in body_rows:
+        cells = []
+        for val in row_vals:
+            cell = WriteOnlyCell(ws, value=val)
+            cell.font = body_font
+            cell.border = thin_border
+            cell.alignment = body_align
+            cells.append(cell)
+        ws.append(cells)
 
     buf = io.BytesIO()
     wb.save(buf)

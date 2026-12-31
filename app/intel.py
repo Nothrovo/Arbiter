@@ -659,7 +659,9 @@ def fetch_sidecar_cache(
 
 
 def query_geo_batch(ips: list[str], timeout: float = 6.0) -> dict[str, dict[str, Any]]:
-    """Best-effort batch geo lookup via ip-api.com (up to 100 IPs per request)."""
+    """Best-effort batch geo lookup via ip-api.com (opt-in only; disabled in airgapped default)."""
+    if os.getenv("ARBITER_ALLOW_EXTERNAL_GEO", "").strip().lower() not in {"1", "true", "yes"}:
+        return {}
     geo_map: dict[str, dict[str, Any]] = {}
     for idx in range(0, len(ips), 100):
         chunk = ips[idx: idx + 100]

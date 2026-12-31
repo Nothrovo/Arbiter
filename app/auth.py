@@ -165,6 +165,9 @@ def get_user(conn, username: str) -> dict[str, Any] | None:
     return found[0] if found else None
 
 
+_DUMMY_PASSWORD_HASH = "pbkdf2_sha256$" + ("00" * 16) + "$" + ("00" * 32)
+
+
 def authenticate_user(conn, username: str, password: str) -> dict[str, Any] | None:
     target = str(username or "").strip().lower()
     if not target or not password:
@@ -175,6 +178,8 @@ def authenticate_user(conn, username: str, password: str) -> dict[str, Any] | No
             if _verify_password(password, str(user.get("password_hash") or "")):
                 return sanitize_user(user)
             return None
+    # Equalize PBKDF2 timing for nonexistent usernames (prevents username enumeration).
+    _verify_password(password, _DUMMY_PASSWORD_HASH)
     return None
 
 

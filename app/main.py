@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -124,6 +126,7 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 def _extract_request_user(request: Request) -> dict[str, Any] | None:
@@ -175,6 +178,22 @@ def _same_origin_request(request: Request) -> bool:
 @app.middleware("http")
 async def no_cache_and_auth_middleware(request: Request, call_next):
     path = request.url.path
+    # Reject oversized non-import request bodies before FastAPI parses JSON into RAM.
+    if request.method in {"POST", "PUT", "PATCH"} and path.startswith("/api/"):
+        cl_raw = request.headers.get("content-length")
+        if cl_raw and cl_raw.isdigit():
+            max_body = 55 * 1024 * 1024 if path.startswith("/api/import") else 4 * 1024 * 1024
+            if int(cl_raw) > max_body:
+                return JSONResponse({"detail": "Ukuran payload melebihi batas yang diizinkan."}, status_code=413)
+    if (
+        path == "/api/auth/logout"
+        and request.method == "POST"
+        and SESSION_COOKIE_NAME in request.cookies
+        and "authorization" not in request.headers
+        and "x-arbiter-token" not in request.headers
+        and not _same_origin_request(request)
+    ):
+        return JSONResponse({"detail": "Permintaan lintas-origin ditolak (CSRF)."}, status_code=403)
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
         if (
             request.method not in {"GET", "HEAD", "OPTIONS"}
@@ -203,26 +222,43 @@ async def no_cache_and_auth_middleware(request: Request, call_next):
                     status_code=401,
                 )
             request.state.user = user
+            role = user.get("role")
             is_admin_only = (
                 path.startswith("/api/auth/users")
                 or path.startswith("/api/database")
                 or (path.startswith("/api/settings") and request.method != "GET")
                 or path in _ADMIN_ONLY_EXACT_PATHS
             )
-            if is_admin_only and user.get("role") != "admin":
+            if is_admin_only and role != "admin":
                 return JSONResponse(
                     {"detail": "Akses ditolak. Fitur ini hanya dapat diakses oleh Admin."},
                     status_code=403,
                 )
+            is_lead_or_admin = (
+                (request.method == "DELETE" and path.startswith("/api/groups/"))
+                or (request.method == "DELETE" and path.startswith("/api/wazuh-queries/"))
+                or path == "/api/alerts/bulk-verdict-pattern"
+            )
+            if is_lead_or_admin and role not in {"admin", "director"}:
+                return JSONResponse(
+                    {"detail": "Akses ditolak. Aksi ini memerlukan role Director atau Admin."},
+                    status_code=403,
+                )
 
     response = await call_next(request)
-    if path == "/" or path.startswith(("/static/js/", "/static/styles/")):
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    elif path.startswith("/static/fonts/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif path == "/" or path.startswith(("/static/js/", "/static/styles/")):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
     response.headers.setdefault(
         "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
         "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
     )
     return response
@@ -775,10 +811,22 @@ def _resolve_flag_reviewer_filter(reviewer: str = "") -> str:
     return raw
 
 
-def _expire_stale_claims(conn) -> int:
-    """PRD Section 3.B Graceful Auto-Release: release claims older than 30 minutes without heartbeat."""
+_LAST_CLAIM_SWEEP_LOCK = threading.Lock()
+_LAST_CLAIM_SWEEP_AT = 0.0
+_CLAIM_SWEEP_INTERVAL_SECONDS = 60.0
+
+
+def _expire_stale_claims(conn, *, force: bool = False) -> int:
+    """PRD Section 3.B Graceful Auto-Release: release claims older than 30 minutes (throttled on reads)."""
+    global _LAST_CLAIM_SWEEP_AT
     if getattr(conn, "_arbiter_profile_mode", "read_write") == "read_only":
         return 0
+    now_mono = time.monotonic()
+    if not force:
+        with _LAST_CLAIM_SWEEP_LOCK:
+            if now_mono - _LAST_CLAIM_SWEEP_AT < _CLAIM_SWEEP_INTERVAL_SECONDS:
+                return 0
+            _LAST_CLAIM_SWEEP_AT = now_mono
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=CLAIM_TIMEOUT_SECONDS)).isoformat()
     try:
         with _savepoint(conn):
@@ -2417,10 +2465,28 @@ def _review_activity_payload(
         where += reviewer_sql
         params.append(selected_reviewer)
 
-    rows = conn.execute(
-        f"SELECT a.reviewed_at FROM wazuh.alerts a WHERE {where}",
-        params,
-    ).fetchall()
+    counts: dict[str, int] = {}
+    if _is_postgres_conn(conn):
+        grouped_rows = conn.execute(
+            f"""SELECT ((a.reviewed_at AT TIME ZONE 'UTC') + make_interval(mins => %s))::date::text AS day,
+                       COUNT(*) AS n
+                FROM wazuh.alerts a
+                WHERE {where}
+                GROUP BY 1""",
+            [offset, *params],
+        ).fetchall()
+        for row in grouped_rows:
+            if row.get("day"):
+                counts[str(row["day"])] = int(row.get("n") or 0)
+    else:
+        rows = conn.execute(
+            f"SELECT a.reviewed_at FROM wazuh.alerts a WHERE {where}",
+            params,
+        ).fetchall()
+        for row in rows:
+            day = _review_local_date(row["reviewed_at"], offset)
+            if day:
+                counts[day] = counts.get(day, 0) + 1
     total_where = "a.reviewed_at IS NOT NULL"
     total_params: list[Any] = []
     if tenant_sql:
@@ -2434,12 +2500,6 @@ def _review_activity_payload(
         total_params,
     ).fetchone()
     total_reviewed = int(reviewed_row["n"] or 0) if reviewed_row else 0
-
-    counts: dict[str, int] = {}
-    for row in rows:
-        day = _review_local_date(row["reviewed_at"], offset)
-        if day:
-            counts[day] = counts.get(day, 0) + 1
 
     days_list = []
     for index in range(days):
@@ -2735,24 +2795,31 @@ def api_realtime_pull(request: Request, payload: dict[str, Any] | None = Body(de
                         deduplicated += 1
                 except Exception:
                     continue
+        # Reload settings under FOR UPDATE so concurrent admin updates are never overwritten.
+        if _is_postgres_conn(conn):
+            with _savepoint(conn):
+                conn.execute("SELECT value FROM wazuh.app_settings WHERE key = 'app' FOR UPDATE")
+            fresh_stored = load_settings(conn)
+        else:
+            fresh_stored = stored
         # Persist the pull timestamp and any updated severity selection.
         if not custom_range or not custom_time_to:
-            stored["realtime"]["last_pull_at"] = now.isoformat()
+            fresh_stored["realtime"]["last_pull_at"] = now.isoformat()
         if custom_range and has_more and isinstance(next_after, list) and next_after:
-            stored["realtime"]["range_cursor"] = {
+            fresh_stored["realtime"]["range_cursor"] = {
                 "signature": range_signature,
                 "search_after": next_after,
                 "saved_at": now.isoformat(),
             }
             range_cursor_saved = True
         else:
-            stored["realtime"].pop("range_cursor", None)
+            fresh_stored["realtime"].pop("range_cursor", None)
             range_cursor_saved = False
         req_user = getattr(request.state, "user", None)
         if req_user is None or req_user.get("role") == "admin":
-            stored["realtime"]["min_rule_level"] = min_rule_level
-            stored["realtime"]["max_rule_level"] = max_rule_level
-        save_settings(conn, stored)
+            fresh_stored["realtime"]["min_rule_level"] = min_rule_level
+            fresh_stored["realtime"]["max_rule_level"] = max_rule_level
+        save_settings(conn, fresh_stored)
 
     return {
         "status": "pulled",
@@ -2896,8 +2963,19 @@ def _get_alerts_for_export(
             if not groups:
                 raise HTTPException(status_code=404, detail="Incident group not found in this scope.")
             meta = dict(groups[0])
+        select_cols = (
+            "a.id, a.alert_id, a.timestamp, a.tenant, a.agent_name, a.agent_ip, a.rule_id, a.rule_level, "
+            "a.description, a.rule_groups, a.decoder, a.location, a.source_ip, a.mitre_ids, a.cve, "
+            "a.data, a.log_signature, a.hit_count, a.first_seen, a.last_seen, a.parsed_details, "
+            "a.is_reviewed, a.reviewed_at, a.reviewer_notes, a.status, a.claimed_by, a.claimed_at, "
+            "a.verdict, a.reviewed_by, a.flag_color, a.flagged_by, a.flagged_at, a.rule_status, "
+            "a.custom_rule_id, a.rule_notes, a.rule_updated_by, a.rule_updated_at, "
+            "COALESCE(a.raw->>'full_log', '') AS full_log"
+            if _is_postgres_conn(conn)
+            else "a.*"
+        )
         alerts = conn.execute(
-            f"""SELECT a.*, ipc.abuse_score, ipc.vt_malicious, ipc.country_code, ipc.isp
+            f"""SELECT {select_cols}, ipc.abuse_score, ipc.vt_malicious, ipc.country_code, ipc.isp
                 FROM wazuh.alerts a
                 LEFT JOIN public.ip_intel_cache ipc ON a.source_ip = ipc.ip
                 {where}
@@ -3059,10 +3137,25 @@ def api_sanitize_logs(payload: dict[str, Any]):
 
 
 @app.get("/api/settings")
-def api_get_settings():
+def api_get_settings(request: Request):
     with get_db() as conn:
         stored = load_settings(conn)
-    return {"settings": redact_settings(stored)}
+    redacted = redact_settings(stored)
+    user = getattr(request.state, "user", None)
+    if user and user.get("role") != "admin":
+        # Non-admin roles only receive safe UI/realtime metadata (no internal URLs/usernames).
+        rt = redacted.get("realtime") or {}
+        redacted = {
+            "ui": redacted.get("ui") or {},
+            "realtime": {
+                "enabled": bool(rt.get("enabled")),
+                "interval_seconds": rt.get("interval_seconds", 30),
+                "min_rule_level": rt.get("min_rule_level", 7),
+                "max_rule_level": rt.get("max_rule_level"),
+            },
+            "exclusions": {"enabled": bool((redacted.get("exclusions") or {}).get("enabled", True)), "rules": []},
+        }
+    return {"settings": redacted}
 
 
 @app.put("/api/settings")
@@ -3858,9 +3951,12 @@ def api_reviewers(request: Request):
 
 
 _LOGIN_LOCK = threading.Lock()
-_LOGIN_ATTEMPTS: dict[tuple[str, str], list[float]] = {}
+_LOGIN_ATTEMPTS: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+_LOGIN_IP_ATTEMPTS: OrderedDict[str, list[float]] = OrderedDict()
 _LOGIN_WINDOW_SECONDS = 300.0
 _LOGIN_MAX_FAILURES = 15
+_LOGIN_MAX_IP_FAILURES = 50
+_LOGIN_MAX_KEYS = 2000
 
 
 def _login_rate_key(request: Request, username: str) -> tuple[str, str]:
@@ -3868,16 +3964,32 @@ def _login_rate_key(request: Request, username: str) -> tuple[str, str]:
     return client_ip, username.lower()
 
 
+def _prune_attempts(store: OrderedDict, cutoff: float) -> None:
+    expired = [k for k, vals in store.items() if not vals or vals[-1] <= cutoff]
+    for k in expired:
+        store.pop(k, None)
+    while len(store) > _LOGIN_MAX_KEYS:
+        store.popitem(last=False)
+
+
 def _check_login_rate_limit(key: tuple[str, str]) -> None:
     now = time.monotonic()
     cutoff = now - _LOGIN_WINDOW_SECONDS
+    client_ip = key[0]
     with _LOGIN_LOCK:
         recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, ()) if ts > cutoff]
         if recent:
             _LOGIN_ATTEMPTS[key] = recent
+            _LOGIN_ATTEMPTS.move_to_end(key)
         else:
             _LOGIN_ATTEMPTS.pop(key, None)
-        if len(recent) >= _LOGIN_MAX_FAILURES:
+        ip_recent = [ts for ts in _LOGIN_IP_ATTEMPTS.get(client_ip, ()) if ts > cutoff]
+        if ip_recent:
+            _LOGIN_IP_ATTEMPTS[client_ip] = ip_recent
+            _LOGIN_IP_ATTEMPTS.move_to_end(client_ip)
+        else:
+            _LOGIN_IP_ATTEMPTS.pop(client_ip, None)
+        if len(recent) >= _LOGIN_MAX_FAILURES or len(ip_recent) >= _LOGIN_MAX_IP_FAILURES:
             raise HTTPException(
                 status_code=429,
                 detail="Terlalu banyak percobaan login gagal. Coba lagi beberapa menit lagi.",
@@ -3887,12 +3999,18 @@ def _check_login_rate_limit(key: tuple[str, str]) -> None:
 def _record_login_failure(key: tuple[str, str]) -> None:
     now = time.monotonic()
     cutoff = now - _LOGIN_WINDOW_SECONDS
+    client_ip = key[0]
     with _LOGIN_LOCK:
-        if len(_LOGIN_ATTEMPTS) > 2000:
-            _LOGIN_ATTEMPTS.clear()
+        _prune_attempts(_LOGIN_ATTEMPTS, cutoff)
+        _prune_attempts(_LOGIN_IP_ATTEMPTS, cutoff)
         recent = [ts for ts in _LOGIN_ATTEMPTS.get(key, ()) if ts > cutoff]
         recent.append(now)
         _LOGIN_ATTEMPTS[key] = recent[-_LOGIN_MAX_FAILURES:]
+        _LOGIN_ATTEMPTS.move_to_end(key)
+        ip_recent = [ts for ts in _LOGIN_IP_ATTEMPTS.get(client_ip, ()) if ts > cutoff]
+        ip_recent.append(now)
+        _LOGIN_IP_ATTEMPTS[client_ip] = ip_recent[-_LOGIN_MAX_IP_FAILURES:]
+        _LOGIN_IP_ATTEMPTS.move_to_end(client_ip)
 
 
 def _clear_login_failures(key: tuple[str, str]) -> None:

@@ -154,6 +154,8 @@ CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_alert_id ON wazuh.alerts(tena
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_review_timestamp ON wazuh.alerts(is_reviewed, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_tenant_review_timestamp ON wazuh.alerts(tenant, is_reviewed, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wazuh_alerts_reviewed_at ON wazuh.alerts(reviewed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_group_members_group_id ON wazuh.alert_group_members(group_id);
+CREATE INDEX IF NOT EXISTS idx_report_audit_logs_created_at ON wazuh.report_audit_logs(created_at DESC);
 -- idx_wazuh_alerts_claim_status, idx_wazuh_alerts_flag_rule_status, and
 -- idx_wazuh_alerts_imported_at are created in init_database() AFTER ALTER TABLE.
 -- Note: highly-cardinal user_agent, url_path, referer, and arbitrary text pattern

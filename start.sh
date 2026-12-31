@@ -38,4 +38,8 @@ echo " Database: PostgreSQL                                     "
 echo " Access URL: http://${HOST}:${PORT}                       "
 echo "=========================================================="
 
-exec "$PY" -m uvicorn app.main:app --host "$HOST" --port "$PORT" --reload
+if [ "${ARBITER_RELOAD:-0}" = "1" ]; then
+    exec "$PY" -m uvicorn app.main:app --host "$HOST" --port "$PORT" --reload
+else
+    exec "$PY" -m uvicorn app.main:app --host "$HOST" --port "$PORT"
+fi
